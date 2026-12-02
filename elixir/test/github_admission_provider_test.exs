@@ -144,12 +144,15 @@ defmodule SymphonyElixir.GitHub.AdmissionProviderTest do
     assert AdmissionProvider.observe(@key, @candidate) == :unknown
   end
 
-  test "a skipped, runnerless, wrong-label or duplicate required job cannot pass" do
+  test "a skipped, wrong-runner, wrong-label or duplicate required job cannot pass" do
     set_run(%{})
 
     for jobs <- [
           [Map.put(job(), "conclusion", "skipped")],
           [Map.put(job(), "runner_id", 0)],
+          [Map.put(job(), "runner_group_id", 8)],
+          [Map.put(job(), "runner_name", "private-ubuntu")],
+          [Map.put(job(), "runner_name", "GitHub Actions ")],
           [Map.put(job(), "labels", ["self-hosted", "ubuntu-24.04"])],
           [job(), job()],
           [Map.put(job(), "run_id", 211)]
@@ -181,6 +184,41 @@ defmodule SymphonyElixir.GitHub.AdmissionProviderTest do
     assert AdmissionProvider.observe(@key, @candidate) == :unknown
     put_get(@run, [])
     assert AdmissionProvider.observe(@key, @candidate) == :unknown
+  end
+
+  test "malformed nested PR, branch and run fields hold without dispatch or evidence" do
+    path = @repo <> "/commits/#{@head}/pulls?per_page=100"
+
+    for malformed <- [
+          Map.put(pr(), "head", "not an object"),
+          Map.put(pr(), "base", [{"sha", @base}]),
+          put_in(pr(), ["head", "repo"], "demo/delivery")
+        ] do
+      put_get(path, [pr(), malformed])
+      assert AdmissionProvider.qualify(@candidate) == :unknown
+      put_get(path, [pr()])
+      put_get(@repo <> "/pulls/17", malformed)
+      assert AdmissionProvider.dispatch(@key, @candidate) == :unknown
+    end
+
+    put_get(@repo <> "/pulls/17", pr())
+    put_get(@repo <> "/branches/main", branch("main", [@base]))
+    assert AdmissionProvider.qualify(@candidate) == :unknown
+    put_get(@repo <> "/branches/main", branch("main", @base))
+    put_get(@repo <> "/branches/trusted-workflows", %{"name" => "trusted-workflows", "commit" => "malformed"})
+    assert AdmissionProvider.qualify(@candidate) == :unknown
+
+    for malformed <- [
+          %{"actor" => "12"},
+          %{"triggering_actor" => [{"id", 12}]},
+          %{"repository" => ["demo/delivery"]},
+          %{"head_repository" => "demo/delivery"}
+        ] do
+      set_run(malformed)
+      assert AdmissionProvider.observe(@key, @candidate) == :unknown
+    end
+
+    refute_received {:rest, :post, _, _}
   end
 
   defp put_config(jobs) do
@@ -236,6 +274,8 @@ defmodule SymphonyElixir.GitHub.AdmissionProviderTest do
       "conclusion" => "success",
       "labels" => ["ubuntu-24.04"],
       "runner_id" => 1,
+      "runner_group_id" => 0,
+      "runner_name" => "GitHub Actions 2",
       "run_id" => 201,
       "head_sha" => @workflow_sha
     }

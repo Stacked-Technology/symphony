@@ -96,6 +96,7 @@ defmodule SymphonyElixir.GitHub.AdmissionProvider do
          :trusted <- trusted_branch(candidate, config),
          {:ok, prs} when is_list(prs) and length(prs) < @page_size <-
            get(config, repo_path(candidate) <> "/commits/#{candidate.head}/pulls?per_page=#{@page_size}"),
+         true <- Enum.all?(prs, &pr_shape?/1),
          [number] <- for(%{"number" => n} = pr <- prs, valid_pr?(pr, candidate), do: n),
          {:ok, pr} <- get(config, repo_path(candidate) <> "/pulls/#{number}"),
          true <- valid_pr?(pr, candidate) and pr["number"] == number,
@@ -111,7 +112,11 @@ defmodule SymphonyElixir.GitHub.AdmissionProvider do
   defp target_base(candidate, config) do
     case get(config, repo_path(candidate) <> "/branches/" <> URI.encode_www_form(candidate.target)) do
       {:ok, %{"name" => name, "commit" => %{"sha" => sha}}} when name == candidate.target ->
-        if sha == candidate.base, do: :current, else: :stale
+        cond do
+          sha == candidate.base -> :current
+          valid_sha?(sha) -> :stale
+          true -> :unknown
+        end
 
       _ ->
         :unknown
@@ -126,21 +131,39 @@ defmodule SymphonyElixir.GitHub.AdmissionProvider do
       when name == config.workflow_branch and sha == config.workflow_sha ->
         :trusted
 
-      {:ok, _} ->
-        :rejected
+      {:ok, %{"name" => name, "commit" => %{"sha" => sha}, "protected" => protected}}
+      when name == config.workflow_branch and is_boolean(protected) ->
+        if valid_sha?(sha), do: :rejected, else: :unknown
 
       _ ->
         :unknown
     end
   end
 
-  defp valid_pr?(pr, candidate) when is_map(pr) do
-    pr["state"] == "open" and pr["draft"] == false and is_integer(pr["number"]) and pr["number"] > 0 and
-      get_in(pr, ["head", "repo", "full_name"]) == candidate.repository and
-      get_in(pr, ["base", "repo", "full_name"]) == candidate.repository and
-      get_in(pr, ["base", "ref"]) == candidate.target and
-      get_in(pr, ["base", "sha"]) == candidate.base and get_in(pr, ["head", "sha"]) == candidate.head
+  defp pr_shape?(%{
+         "state" => state,
+         "draft" => draft,
+         "number" => number,
+         "head" => %{"sha" => head, "repo" => %{"full_name" => head_repo}},
+         "base" => %{"sha" => base, "ref" => target, "repo" => %{"full_name" => base_repo}}
+       }) do
+    state in ["open", "closed"] and is_boolean(draft) and positive_integer?(number) and
+      valid_sha?(head) and valid_sha?(base) and is_binary(target) and is_binary(head_repo) and is_binary(base_repo)
   end
+
+  defp pr_shape?(_pr), do: false
+
+  defp valid_pr?(
+         %{
+           "state" => "open",
+           "draft" => false,
+           "number" => number,
+           "head" => %{"sha" => head, "repo" => %{"full_name" => repo}},
+           "base" => %{"sha" => base, "ref" => target, "repo" => %{"full_name" => repo}}
+         },
+         %{head: head, base: base, target: target, repository: repo}
+       ),
+       do: positive_integer?(number)
 
   defp valid_pr?(_pr, _candidate), do: false
 
@@ -187,10 +210,19 @@ defmodule SymphonyElixir.GitHub.AdmissionProvider do
 
   defp valid_run?(_run, _config, _key, _candidate, _id), do: false
 
-  defp run_owner?(run, config, repo) do
-    get_in(run, ["repository", "full_name"]) == repo and get_in(run, ["head_repository", "full_name"]) == repo and
-      get_in(run, ["actor", "id"]) == config.actor_id and get_in(run, ["triggering_actor", "id"]) == config.actor_id
-  end
+  defp run_owner?(
+         %{
+           "repository" => %{"full_name" => repo},
+           "head_repository" => %{"full_name" => repo},
+           "actor" => %{"id" => actor},
+           "triggering_actor" => %{"id" => actor}
+         },
+         %{actor_id: actor},
+         repo
+       ),
+       do: true
+
+  defp run_owner?(_run, _config, _repo), do: false
 
   defp receipt_result(%{"status" => "completed", "conclusion" => "success"}, config, key, candidate, id) do
     with true <- successful_jobs?(config, candidate, id),
@@ -227,8 +259,19 @@ defmodule SymphonyElixir.GitHub.AdmissionProvider do
 
   defp successful_job?(jobs, {name, label}, id, sha) do
     case Enum.filter(jobs, &named?(&1, "name", name)) do
-      [%{"status" => "completed", "conclusion" => "success", "labels" => [^label], "runner_id" => runner} = job] ->
-        positive_integer?(runner) and job["run_id"] == id and job["head_sha"] == sha
+      [
+        %{
+          "status" => "completed",
+          "conclusion" => "success",
+          "labels" => [^label],
+          "runner_id" => runner,
+          "runner_group_id" => 0,
+          "runner_name" => "GitHub Actions " <> runner_name,
+          "run_id" => ^id,
+          "head_sha" => ^sha
+        }
+      ] ->
+        positive_integer?(runner) and runner_name != ""
 
       _ ->
         false
