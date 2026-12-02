@@ -20,6 +20,7 @@ concurrency:
 
 jobs:
   build:
+    if: github.repository == 'openai/symphony' || vars.SYMPHONY_ENABLE_RELEASE_PUBLISH == 'true'
     name: build-${{ matrix.target }}
     runs-on: ubuntu-24.04
     strategy:
