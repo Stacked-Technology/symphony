@@ -1,0 +1,81 @@
+# Agent-native delivery: architecture and roadmap
+
+This proposal extends the upstream Symphony control plane; it does not replace
+Git or require a second orchestrator. Upstream keeps its role: polling the tracker,
+coordinating attempts, and giving each coding agent an isolated workspace.
+The fork adds optional policy and state between a completed changeset and
+publication. Git remains the storage and integration engine, and GitHub remains a
+durable remote and supported governance and publication surface.
+
+## Start with one end-to-end proof
+
+In a synthetic repository, complete two independent tasks in isolated worktrees.
+Submit their exact commit IDs to the coordinator and combine them in a candidate
+bound to the target branch's exact base. Run the declared validation once on the
+combined result. Record the base, candidate commit/tree, constituent changesets
+and validation outcome. Publish a single release PR with the same validated head
+and ancestry; preserve individual task and commit attribution.
+
+The proof must also show that a failed candidate does not publish and that a
+target branch update invalidates stale evidence. Rebuild or revalidate against
+the updated base before publishing. Start with deterministic Git operations and
+a local test command. Do not require a cache, speculative scheduling, multiple
+hosts, a new service, or an automatic production deploy to prove the flow.
+
+## Proposed control plane
+
+- **Admission:** Coordinate ordering before expensive validation, not in a
+  billed runner. Admission binds a candidate to the exact head, base, and
+  applicable validation policy. A newer head or incompatible base requires
+  reevaluation. Tests and release policies belong to the consuming repository.
+- **Delivery modes:** Keep ordinary task-to-PR behavior as the default. Opt-in
+  batch PR mode publishes several compatible changes as one PR. Opt-in local-first
+  mode accepts local Git commits in isolated worktrees and publishes a validated
+  candidate without intermediate PRs.
+- **Integration:** Keep a durable changeset queue and immutable candidates in
+  one logical control plane. Use overlap and dependencies to inform ordering,
+  not to block all parallel work. Add priorities, recovery, and speculation only
+  when exact-input validation and invalidation are proven.
+- **Validation:** Begin with repository-supplied commands. Add failure isolation
+  and selective reuse separately. Reuse only identical validated inputs, including
+  relevant dependencies, toolchain, architecture, environment, and policy. A
+  developer-agent claim or cache entry is not trusted release evidence.
+- **Publication:** Use a trusted release identity separate from coding agents.
+  Preserve branch protection, required checks, and review rules. Bind evidence
+  and artifact digests to the published source snapshot. Production credentials,
+  deployment hooks, permissions, and rollback policy are consuming-repository
+  concerns, not requirements of this fork's CI.
+
+## Limits of the first version
+
+Do not publish implementation details, credentials, configuration, logs,
+artifacts, or benchmarks from private consuming projects. Public CI runs on
+standard GitHub-hosted runners with synthetic inputs and no access to private
+workers, stores, or deploy credentials. Treat PR-supplied code and artifacts
+as untrusted until they pass the configured trusted validation path. Never run
+an untrusted PR with private release credentials. Do not publish speed or
+cost claims until matched measurements show a result.
+
+## Syncing from upstream
+
+Keep `openai/symphony` as the upstream remote. Sync from upstream `main` into a
+dedicated branch and open a reviewed PR against the fork's `main`. Note the exact
+upstream commit and any conflict resolutions or behavior changes. Run ordinary
+hosted CI and any compatibility checks applicable to the diff. Do not force-push
+`main` or replace history. Retain the upstream Apache 2.0 license, notices,
+and attribution, and keep additions opt-in rather than making consuming
+workflows adopt fork-specific defaults.
+
+## Phases
+
+| Phase | Deliverable |
+| --- | --- |
+| [0](https://github.com/Stacked-Technology/symphony/issues?q=milestone%3A%22Phase+0%22) | Public fork, upstream sync, and isolated CI |
+| [1](https://github.com/Stacked-Technology/symphony/issues?q=milestone%3A%22Phase+1%22) | Configurable, equivalent admission |
+| [2](https://github.com/Stacked-Technology/symphony/issues?q=milestone%3A%22Phase+2%22) | Compatible traditional, batched, and local-first modes |
+| [3](https://github.com/Stacked-Technology/symphony/issues?q=milestone%3A%22Phase+3%22) | Native candidate integration and recovery |
+| [4](https://github.com/Stacked-Technology/symphony/issues?q=milestone%3A%22Phase+4%22) | Failure isolation and exact revalidation |
+| [5](https://github.com/Stacked-Technology/symphony/issues?q=milestone%3A%22Phase+5%22) | Incremental validation and cache trust |
+| [6](https://github.com/Stacked-Technology/symphony/issues?q=milestone%3A%22Phase+6%22) | Pluggable distributed execution |
+| [7](https://github.com/Stacked-Technology/symphony/issues?q=milestone%3A%22Phase+7%22) | Trusted release, artifact promotion, and rollback |
+| [8](https://github.com/Stacked-Technology/symphony/issues?q=milestone%3A%22Phase+8%22) | Matched benchmarks and controlled adoption |

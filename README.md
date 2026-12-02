@@ -10,6 +10,20 @@ _In this [demo video](https://player.vimeo.com/video/1186371009?h=5626e4b899), S
 > [!WARNING]
 > Symphony is a low-key engineering preview for testing in trusted environments.
 
+## Stacked Technology fork: agent-native delivery
+
+This public fork keeps upstream Symphony’s Elixir reference implementation and its
+existing workflow. Upstream coordinates isolated coding-agent runs and can take
+individual tasks through pull requests. This fork will explore coordinating the
+delivery of several completed changes together: deciding when to validate, testing
+an exact combined candidate, and publishing one trusted release PR.
+
+Those capabilities are planned, not enabled. The initial proof will use only
+synthetic repositories. Existing Symphony workflows will remain compatible by
+default; alternative delivery modes will be opt-in. See the
+[architecture and roadmap](docs/agent-native-delivery.md) for the first experiment,
+trust boundaries, and upstream synchronization policy.
+
 ## Running Symphony
 
 ### Requirements
