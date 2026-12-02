@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   nightly:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && (github.repository == 'openai/symphony' || vars.SYMPHONY_ENABLE_RELEASE_PUBLISH == 'true')
     uses: ./.github/workflows/burrito-release.yml
     with:
       nightly: true
