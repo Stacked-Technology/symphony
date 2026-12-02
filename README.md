@@ -18,9 +18,10 @@ individual tasks through pull requests. This fork will explore coordinating the
 delivery of several completed changes together: deciding when to validate, testing
 an exact combined candidate, and publishing one trusted release PR.
 
-Those capabilities are planned, not enabled. The initial proof will use only
-synthetic repositories. Existing Symphony workflows will remain compatible by
-default; alternative delivery modes will be opt-in. See the
+The first opt-in batch entry point has been tested in a
+[synthetic release PR](https://github.com/Stacked-Technology/symphony-delivery-fixture/pull/1).
+It is not wired into the default worker lifecycle or production deployment.
+Admission, local-first scheduling, and broader release automation are planned. See the
 [architecture and roadmap](docs/agent-native-delivery.md) for the first experiment,
 trust boundaries, and upstream synchronization policy.
 
