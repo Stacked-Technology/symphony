@@ -44,7 +44,7 @@ defmodule SymphonyElixir.Application do
     ]
 
     Supervisor.start_link(
-      children,
+      children ++ admission_children(),
       strategy: :one_for_one,
       name: SymphonyElixir.Supervisor
     )
@@ -54,6 +54,13 @@ defmodule SymphonyElixir.Application do
   def stop(_state) do
     SymphonyElixir.StatusDashboard.render_offline_status()
     :ok
+  end
+
+  defp admission_children do
+    case Application.get_env(:symphony_elixir, :admission) do
+      nil -> []
+      opts when is_list(opts) -> [{SymphonyElixir.Admission, opts}]
+    end
   end
 
   defp start_burrito_cli do
