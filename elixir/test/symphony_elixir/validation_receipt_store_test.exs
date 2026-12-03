@@ -98,4 +98,29 @@ defmodule SymphonyElixir.ValidationReceiptStoreTest do
     assert {:error, :invalid_store} = ValidationReceiptStore.fetch(store, input, observed)
     assert {:error, :invalid_store} = ValidationReceiptStore.put(store, input, observed, receipt)
   end
+
+  test "persistent write errors do not report a cache hit", ctx do
+    {limit, 0} = System.cmd("getconf", ["PATH_MAX", ctx.tmp_dir])
+    max_length = limit |> String.trim() |> String.to_integer()
+    # There is room for the final receipt name but not its atomic staging name.
+    root = reach_length(ctx.tmp_dir, max_length - 80)
+    File.chmod!(root, 0o700)
+    assert {:ok, store} = ValidationReceiptStore.open(root, ctx.verify)
+    assert {:error, {:write, :enametoolong}} = ValidationReceiptStore.put(store, ctx.input, ctx.observed, ctx.receipt)
+    assert :miss = ValidationReceiptStore.fetch(store, ctx.input, ctx.observed)
+  end
+
+  defp reach_length(root, length) do
+    case length - byte_size(root) do
+      0 ->
+        root
+
+      remaining ->
+        segment = min(100, remaining - 1)
+        segment = if remaining - segment == 2, do: segment - 1, else: segment
+        next = Path.join(root, String.duplicate("x", segment))
+        File.mkdir!(next)
+        reach_length(next, length)
+    end
+  end
 end
