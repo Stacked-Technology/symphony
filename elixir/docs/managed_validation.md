@@ -63,6 +63,14 @@ group and includes the proved combination in `with_changesets`.
 
 ## Adaptive delivery and speculative checks
 
+For the built-in supervised operator runtime, use the top-level
+`integration_window` and `speculation` options and the guarded launcher
+operations in the `OperatorDeliveryRuntime` documentation. It obtains
+scheduling evidence after loading eligible changes, and durably claims each
+speculative check. The adapter contract below is for a trusted caller that
+owns its own progression loop; the adapter does not trigger projection on
+its own. Choose one scheduling contract rather than configuring both.
+
 Set `config.settings.integration_window` in private operator settings with
 `max_wait_ms`, `budget`, `default_cost`, and `component_costs`. The trusted
 `delivery_load` request carries `scope`, `limit`, and the coordinator's
