@@ -60,3 +60,49 @@ a flat candidate in the original commit order. Grouped results become a flat,
 dependency-closed release list after routing, subject to fresh exact validation
 by the delivery integration. A `:dependency_group` route defers the named
 group and includes the proved combination in `with_changesets`.
+
+## Adaptive delivery and speculative checks
+
+Set `config.settings.integration_window` in private operator settings with
+`max_wait_ms`, `budget`, `default_cost`, and `component_costs`. The trusted
+`delivery_load` request carries `scope`, `limit`, and the coordinator's
+monotonic `now_ms` when the window is configured. A ready reply adds
+`available_slots` and supplies `queued_at_ms`, `urgent`, and `components`
+for every eligible row, or every admitted row when using the ChangesetStore.
+Use the request's `now_ms` minus the trusted queue age in milliseconds.
+Legacy loading uses the existing request and ready reply.
+
+To enable speculative checks, set `config.settings.speculative_validation`
+to `true`, configure managed validation, and register the read-only
+`delivery_load_speculative` launcher operation. When the progress owner has
+independently verified that its predecessor is still pending, call
+`load_speculative.(scope, limit, pending)` with the pending
+`repository`, `target`, `base`, `head`, and `tree`. The launcher receives
+`scope`, `limit`, the pending `predecessor` as `{base, head, tree}`, and
+`now_ms` when a window is configured.
+
+The reply has exactly the scoped envelope below. The launcher independently
+observes the actual target. The adapter checks its tree against the pending
+base commit in the trusted local checkout. The projected commits must descend from
+`base` and omit predecessor work. Include completed prerequisites needed for
+the projected selection. With a window, use the same scheduling fields as
+for a ready reply.
+
+```text
+scope, status = "speculative", actual_base = {head, tree},
+predecessor = {base: {head, tree}, candidate: {head, tree}},
+base, base_tree, eligible, completed, available_slots
+```
+
+The adapter returns `{:speculative, summary}` only on this callback. Its
+separate validator runs the managed checks under the speculative purpose,
+archives `purpose: :speculative` and `release_evidence: false`, and uses a
+speculative key namespace for both the durable receipt and the advisory
+result. Publication requires a dedicated normal validation result and
+fresh admission after the predecessor lands. Keep normal progress and
+reconciliation active while the speculative result is available.
+
+Artifact and tool cache settings apply to managed validation because approved
+commands run through the local validation worker. The guarded JSON launcher
+has its own minimal environment. An external `delivery_validate` launcher
+owns the cache policy for any build it launches.

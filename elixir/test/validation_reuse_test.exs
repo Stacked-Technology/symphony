@@ -79,6 +79,22 @@ defmodule SymphonyElixir.ValidationReuseTest do
     end
   end
 
+  test "speculative receipt identities stay separate from publication identities" do
+    speculative = Map.put(@specification, :purpose, :speculative)
+    assert {:ok, ordinary} = ValidationReuse.key(@specification)
+    assert {:ok, advisory} = ValidationReuse.key(speculative)
+    assert "symphony-speculative:v1:" <> namespaced = advisory
+    assert namespaced =~ ~r/\A[0-9a-f]{64}\z/
+    refute namespaced == ordinary
+    refute ValidationReuse.speculative_key?(ordinary)
+    assert ValidationReuse.speculative_key?(advisory)
+
+    receipt = %{key: advisory, outcome: :passed, artifacts: %{}, proof: :test_proof}
+    assert ValidationReuse.reusable?(speculative, receipt, %{}, fn _ -> :ok end)
+    refute ValidationReuse.reusable?(@specification, receipt, %{}, fn _ -> flunk("wrong trust domain") end)
+    assert :uncacheable = ValidationReuse.key(Map.put(speculative, :mode, :live))
+  end
+
   test "known SHA-256 test vector" do
     assert ValidationReuse.digest("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
   end

@@ -14,13 +14,22 @@ defmodule SymphonyElixir.ValidationReuse do
   This module does not store, fetch, or authenticate cache entries itself.
   """
 
+  @speculative_prefix "symphony-speculative:v1:"
+
   @type digest :: String.t()
+  @type key :: String.t()
   @type digests :: %{optional(String.t()) => digest()}
-  @type receipt :: %{key: digest(), outcome: :passed, artifacts: digests(), proof: term()}
+  @type receipt :: %{key: key(), outcome: :passed, artifacts: digests(), proof: term()}
   @type verifier :: (receipt() -> :ok | {:error, term()})
 
-  @doc "Return an exact reusable key only for declared deterministic work."
-  @spec key(term()) :: {:ok, digest()} | :uncacheable
+  @doc "Return an exact reusable key, with a separate namespace for speculative work."
+  @spec key(term()) :: {:ok, key()} | :uncacheable
+  def key(%{purpose: :speculative} = spec) do
+    with {:ok, exact} <- key(Map.delete(spec, :purpose)) do
+      {:ok, @speculative_prefix <> digest("speculative:" <> exact)}
+    end
+  end
+
   def key(
         %{
           mode: :deterministic,
@@ -42,6 +51,11 @@ defmodule SymphonyElixir.ValidationReuse do
   end
 
   def key(_), do: :uncacheable
+
+  @doc "Identify the key namespace reserved for speculative evidence."
+  @spec speculative_key?(term()) :: boolean()
+  def speculative_key?(@speculative_prefix <> _), do: true
+  def speculative_key?(_), do: false
 
   @doc """
   Accept only a successful, authentic receipt for the exact key and artifacts.

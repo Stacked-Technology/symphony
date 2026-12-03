@@ -15,7 +15,7 @@ defmodule SymphonyElixir.ValidationBuildCache do
     with true <- artifact_settings?(artifacts) and tool_settings?(tools),
          true <- separate_roots?(settings, artifacts, tools) do
       inputs = Map.delete(job.validation_input.inputs, "symphony.exact-delivery")
-      specification = %{job.validation_input | inputs: inputs}
+      specification = job.validation_input |> Map.delete(:purpose) |> Map.put(:inputs, inputs)
       namespace = {specification, job.placement.isolation_pool, Map.get(job, :cache_scope)}
       {:ok, %{artifacts: artifacts, tools: tools, namespace: digest(namespace)}}
     else

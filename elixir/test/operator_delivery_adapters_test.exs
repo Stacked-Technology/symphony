@@ -1,8 +1,14 @@
 defmodule SymphonyElixir.OperatorDeliveryAdaptersTest do
   use ExUnit.Case, async: true
 
-  alias SymphonyElixir.DeliveryCycle
-  alias SymphonyElixir.{ExecutionRegistry, OperatorDeliveryAdapters, ValidationLeases, ValidationReceiptStore}
+  alias SymphonyElixir.{
+    ChangesetStore,
+    DeliveryCycle,
+    ExecutionRegistry,
+    OperatorDeliveryAdapters,
+    ValidationLeases,
+    ValidationReceiptStore
+  }
 
   @repo "example/project"
   @target "delivery/integration"
@@ -26,6 +32,9 @@ defmodule SymphonyElixir.OperatorDeliveryAdaptersTest do
   }
   @operations ~w(delivery_load delivery_validate delivery_failure delivery_claim delivery_reconcile delivery_finish)
   @plan %{operations: @operations}
+  @projection_operation "delivery_load_speculative"
+  @wire_scope %{"repository" => @repo, "target" => @target}
+  @window %{max_wait_ms: 30_000, budget: 20, default_cost: %{validation: 2, conflict: 3}, component_costs: %{}}
   @pull "https://github.com/#{@repo}/pull/7"
   @ref "refs/heads/#{@namespace}/#{@head}"
   @withdrawn {:error, :unverified}
@@ -193,6 +202,7 @@ defmodule SymphonyElixir.OperatorDeliveryAdaptersTest do
 
     for details <- [
           %{"status" => "passed", "key" => ""},
+          %{"status" => "passed", "key" => "symphony-speculative:v1:" <> @head},
           %{"status" => "unknown"},
           %{"status" => "failed", "routes" => [nil]},
           %{"status" => "failed", "routes" => [%{"id" => "", "commit" => @change, "kind" => "fails_alone"}]},
@@ -201,6 +211,183 @@ defmodule SymphonyElixir.OperatorDeliveryAdaptersTest do
       a = adapters(fn _, json -> response(json, details) end)
       assert @withdrawn == a.validate.(@scope, @candidate)
     end
+  end
+
+  test "requires an explicit window policy and well-formed scheduling fields from the exact launcher scope" do
+    invalid = {:error, :invalid_delivery_adapter_settings}
+    settings = Map.put(@settings, :publication, self())
+    assert invalid == OperatorDeliveryAdapters.build(Map.put(settings, :integration_window, %{@window | budget: -1}), @plan)
+    assert invalid == OperatorDeliveryAdapters.build(Map.put(settings, :speculative_validation, true), @plan)
+
+    for make_reply <- [
+          &Map.delete(&1, "available_slots"),
+          &Map.put(&1, "available_slots", -1),
+          &put_in(&1["scope"]["target"], "other"),
+          &update_in(&1["eligible"], fn [row] -> [Map.delete(row, "urgent")] end),
+          &update_in(&1["eligible"], fn [row] -> [Map.put(row, "urgent", "true")] end),
+          &update_in(&1["eligible"], fn [row] -> [Map.update!(row, "queued_at_ms", fn time -> time + 1 end)] end),
+          &update_in(&1["eligible"], fn [row] -> [Map.put(row, "components", ["app", "app"])] end)
+        ] do
+      callbacks =
+        adapters(
+          fn "delivery_load", %{"scope" => @wire_scope, "limit" => 128, "now_ms" => clock} ->
+            {:ok, make_reply.(ready(@base, [scheduled_row(@change_row, clock)]))}
+          end,
+          %{integration_window: @window}
+        )
+
+      assert callbacks.integration_window == @window
+      assert @withdrawn == callbacks.load.(@scope, 128)
+      refute Map.has_key?(callbacks, :validate_speculative)
+    end
+
+    legacy = adapters(fn "delivery_load", _ -> {:ok, ready(@base, [scheduled_row(@change_row, 0)])} end)
+    assert @withdrawn == legacy.load.(@scope, 128)
+    refute Map.has_key?(legacy, :integration_window)
+  end
+
+  @tag :tmp_dir
+  test "attaches trusted window fields only to durable admitted rows in the changeset store", %{tmp_dir: root} do
+    fixture = managed_fixture(root)
+    bare = Path.join(root, "intake.git")
+    [commit] = fixture.retained.changesets
+    base = fixture.retained.base
+    ref = "refs/heads/" <> @target
+    git(fixture.repo, ["update-ref", ref, base])
+    git(fixture.repo, ["update-ref", "refs/heads/worker-fixture", commit])
+    git(root, ["clone", "--bare", fixture.repo, bare])
+    {:ok, store} = ChangesetStore.open(bare, @repo)
+    {:ok, key} = ChangesetStore.intake(store, %{target: ref, base: base, head: commit, worker: "attempt"})
+
+    config = Map.merge(managed_config(fixture), %{changeset_inventory: store, integration_window: @window})
+    plan = %{operations: List.delete(@operations, "delivery_validate")}
+
+    runner = fn ^plan, "delivery_load", %{"scope" => @wire_scope, "limit" => 128, "now_ms" => now} ->
+      row = %{"id" => "admitted", "key" => key, "priority" => 2, "dependencies" => []}
+
+      result =
+        ready(base, [])
+        |> Map.delete("eligible")
+        |> Map.merge(%{"admitted" => [scheduled_row(row, now)], "excluded" => []})
+
+      {:ok, result}
+    end
+
+    assert {:ok, callbacks} = OperatorDeliveryAdapters.build(config, plan, runner)
+    assert {:ready, %{base: ^base, available_slots: 1, eligible: [admitted]}} = callbacks.load.(@scope, 128)
+    assert %{id: "admitted", commit: ^commit, paths: ["app/other"], queued_at_ms: now, urgent: true, components: ["app"]} = admitted
+    assert now <= System.monotonic_time(:millisecond)
+  end
+
+  @tag :tmp_dir
+  test "the guarded launcher projects an exact pending predecessor and managed validation delivers advisory evidence", %{tmp_dir: root} do
+    fixture = managed_fixture(root)
+    pending = Map.put(exact(fixture.retained), :number, 7)
+    projection = projection_fixture(fixture, pending)
+    config = speculative_config(fixture, root)
+    launcher = launcher_fixture(root)
+    plan = launcher.plan
+
+    assert {:error, :invalid_delivery_adapter_settings} =
+             OperatorDeliveryAdapters.build(config, %{plan | operations: List.delete(plan.operations, @projection_operation)})
+
+    assert {:ok, callbacks} = OperatorDeliveryAdapters.build(config, plan)
+    [admitted] = fixture.retained.changesets
+    queued = %{@change_row | "commit" => admitted, "dependencies" => []}
+    write_launcher_response(launcher, "delivery_load", ready(pending.base, [scheduled_row(queued, System.monotonic_time(:millisecond))]))
+    assert {:ready, %{base: actual, available_slots: 1, eligible: [%{urgent: true}]}} = callbacks.load.(@scope, 128)
+    assert actual == pending.base
+    assert %{"scope" => @wire_scope, "limit" => 128, "now_ms" => normal_clock} = read_launcher_request(launcher, "delivery_load")
+    assert is_integer(normal_clock)
+
+    write_launcher_response(launcher, @projection_operation, projection)
+    assert {:speculative, summary} = callbacks.load_speculative.(@scope, 128, pending)
+
+    assert %{
+             "scope" => @wire_scope,
+             "limit" => 128,
+             "now_ms" => clock,
+             "predecessor" => %{"base" => sent_base, "head" => sent_head, "tree" => sent_tree}
+           } = read_launcher_request(launcher, @projection_operation)
+
+    assert {sent_base, sent_head, sent_tree} == {pending.base, pending.head, pending.tree}
+    assert is_integer(clock)
+    assert summary.base == pending.head and summary.base_tree == pending.tree
+    assert summary.actual_base.head == pending.base
+    assert summary.predecessor.candidate == %{head: pending.head, tree: pending.tree}
+    assert [%{commit: projected_commit, urgent: true}] = summary.eligible
+    assert {:ok, candidate} = callbacks.prepare.(@scope, summary.base, [projected_commit])
+
+    assert {:ok, %{key: advisory, snapshot: snapshot, release_evidence: false, outcome: :passed}} =
+             callbacks.validate_speculative.(@scope, candidate)
+
+    assert snapshot == exact(candidate)
+    assert "symphony-speculative:v1:" <> _ = advisory
+    assert_receive {:archived, %{purpose: :speculative, release_evidence: false} = speculative_archive}
+    assert %{key: ^advisory, outcome: :passed, artifacts: artifacts} = speculative_archive
+    digest = artifacts["bundle"]
+    store = fixture.settings.receipt_store
+    assert {:ok, "projected"} = ValidationReceiptStore.read_artifact(store, digest)
+
+    intent = intent_for(candidate, speculative_archive.key)
+    assert @withdrawn == callbacks.claim.(@scope, intent)
+    assert :unknown == callbacks.publish.(@scope, intent)
+    assert :unknown == callbacks.reconcile.(@scope, intent)
+    assert @withdrawn == callbacks.finish.(@scope, intent, :stale)
+    refute_received {:"$gen_call", _, _}
+
+    pending_json = Jason.decode!(Jason.encode!(intent))
+    write_launcher_response(launcher, "delivery_load", %{"scope" => @wire_scope, "status" => "pending", "intent" => pending_json})
+    assert @withdrawn == callbacks.load.(@scope, 128)
+
+    assert @withdrawn == callbacks.validate_speculative.(@scope, candidate)
+    refute_received {:archived, _}
+
+    assert {:ok, %{key: normal, outcome: :passed}} = callbacks.validate.(@scope, candidate)
+    assert_receive {:archived, %{key: ^normal, outcome: :passed, artifacts: ^artifacts} = normal_archive}
+    refute Map.has_key?(normal_archive, :purpose)
+    assert normal != advisory
+    assert {:ok, %{key: ^normal, outcome: :passed}} = callbacks.validate.(@scope, candidate)
+    refute_received {:archived, _}
+    assert [_cache] = File.ls!(config.managed_validation.settings.tool_cache.root)
+  end
+
+  @tag :tmp_dir
+  test "rejects unverified projections and keeps speculative envelopes out of normal admission", %{tmp_dir: root} do
+    fixture = managed_fixture(root)
+    pending = exact(fixture.retained)
+    projection = projection_fixture(fixture, pending)
+
+    config = managed_config(fixture) |> Map.put(:speculative_validation, true)
+    plan = %{operations: [@projection_operation | List.delete(@operations, "delivery_validate")]}
+
+    without_window =
+      update_in(projection["eligible"], fn rows ->
+        Enum.map(rows, &Map.take(&1, Map.keys(@change_row)))
+      end)
+
+    for reply <- [
+          put_in(without_window["scope"]["repository"], "other/project"),
+          put_in(without_window["actual_base"]["tree"], @tree),
+          without_window |> put_in(["actual_base", "tree"], @tree) |> put_in(["predecessor", "base", "tree"], @tree),
+          put_in(without_window["predecessor"]["candidate"]["head"], @head),
+          Map.put(without_window, "base_tree", @tree),
+          Map.put(without_window, "available_slots", -1),
+          Map.put(without_window, "status", "ready"),
+          Map.put(without_window, "eligible", [@change_row, @change_row])
+        ] do
+      assert {:ok, callbacks} = OperatorDeliveryAdapters.build(config, plan, fn _, _, _ -> {:ok, reply} end)
+      assert @withdrawn == callbacks.load_speculative.(@scope, 1, pending)
+    end
+
+    assert {:ok, callbacks} = OperatorDeliveryAdapters.build(config, plan, fn _, _, _ -> {:ok, without_window} end)
+    assert {:speculative, %{base: base, available_slots: 1}} = callbacks.load_speculative.(@scope, 128, pending)
+    assert base == pending.head
+    assert @withdrawn == callbacks.load.(@scope, 128)
+    assert @withdrawn == callbacks.load_speculative.(@scope, 128, %{pending | target: "other"})
+    assert @withdrawn == callbacks.load_speculative.(@scope, 128, %{pending | head: pending.base})
+    assert @withdrawn == callbacks.validate_speculative.(@scope, fixture.failed)
+    assert_receive {:archived, %{purpose: :speculative, release_evidence: false, outcome: :failed}}
   end
 
   @tag :tmp_dir
@@ -484,6 +671,7 @@ defmodule SymphonyElixir.OperatorDeliveryAdaptersTest do
           fn _, _ -> throw(:unverified) end,
           fn _, _ -> {:ok, put_in(job.candidate.tree, @tree)} end,
           fn _, _ -> {:ok, put_in(job.validation_input.inputs, :forged)} end,
+          fn _, _ -> {:ok, %{job | validation_input: Map.put(job.validation_input, :purpose, :speculative)}} end,
           fn _, _ -> {:ok, %{job | changed_paths: [".github/workflows/check.yml"]}} end
         ] do
       callbacks = config |> put_in([:managed_validation, :job], replacement) |> managed_adapters()
@@ -511,6 +699,114 @@ defmodule SymphonyElixir.OperatorDeliveryAdaptersTest do
         ] do
       assert invalid == OperatorDeliveryAdapters.build(bad, @plan)
     end
+  end
+
+  defp ready(base, rows) do
+    %{"scope" => @wire_scope, "status" => "ready", "base" => base, "eligible" => rows, "completed" => [], "available_slots" => 1}
+  end
+
+  defp scheduled_row(row, clock) do
+    Map.merge(row, %{"queued_at_ms" => clock, "urgent" => true, "components" => ["app"]})
+  end
+
+  defp projection_fixture(fixture, pending) do
+    git(fixture.repo, ["checkout", "-q", "--detach", pending.head])
+    File.write!(Path.join(fixture.repo, "app/actual"), "projected")
+    git(fixture.repo, ~w(commit -qam projected))
+    commit = git(fixture.repo, ~w(rev-parse HEAD))
+    row = %{@change_row | "id" => "next", "commit" => commit, "paths" => ["app/actual"], "dependencies" => ["before"]}
+    actual = %{"head" => pending.base, "tree" => git(fixture.repo, ["rev-parse", pending.base <> "^{tree}"])}
+    target = %{"head" => pending.head, "tree" => pending.tree}
+    clock = System.monotonic_time(:millisecond)
+
+    Map.merge(ready(pending.head, [scheduled_row(row, clock)]), %{
+      "status" => "speculative",
+      "base_tree" => pending.tree,
+      "actual_base" => actual,
+      "predecessor" => %{"base" => actual, "candidate" => target},
+      "completed" => ["before"]
+    })
+  end
+
+  defp speculative_config(fixture, root) do
+    staging = private_directory(root, "artifact-export")
+    tools = private_directory(root, "tool-cache")
+    program = ~s|{ if (ENVIRON["CCACHE_DIR"] == "") exit 2; printf "%s", $0 > (ENVIRON["SYMPHONY_VALIDATION_OUTPUT_DIR"] "/bundle") }|
+    command = {fixture_tool(root, "awk"), [program, "app/actual"]}
+    settings = fixture.settings
+    settings = put_in(settings.launch.commands["check"], command)
+
+    managed =
+      Map.merge(settings, %{
+        artifact_cache: %{staging_root: staging, outputs: ["bundle"]},
+        tool_cache: %{root: tools, kind: :ccache}
+      })
+
+    attempts = :atomics.new(1, [])
+
+    builder = fn scope, candidate ->
+      {:ok, job} = fixture.builder.(scope, candidate)
+      attempt = :atomics.add_get(attempts, 1, 1)
+      {:ok, %{job | owner: job.owner <> "-" <> Integer.to_string(attempt)}}
+    end
+
+    fixture
+    |> managed_config()
+    |> Map.merge(%{integration_window: @window, speculative_validation: true})
+    |> put_in([:managed_validation], %{settings: managed, job: builder})
+  end
+
+  defp launcher_fixture(root) do
+    dir = private_directory(root, "launcher-fixture")
+    launcher = Path.join(dir, "launch")
+
+    File.write!(launcher, """
+    #!/bin/sh
+    IFS= read -r request || exit 1
+    dir="${0%/*}"
+    case "$1" in
+      delivery_load|delivery_load_speculative)
+        printf '%s\\n' "$request" > "$dir/$1.request"
+        exec /bin/cat "$dir/$1.reply"
+        ;;
+      *) exit 1;;
+    esac
+    """)
+
+    File.chmod!(launcher, 0o700)
+
+    plan = %{
+      launcher: launcher,
+      owner_uid: File.stat!(launcher).uid,
+      guard: fn ^launcher -> :ok end,
+      operations: [@projection_operation | List.delete(@operations, "delivery_validate")],
+      timeout_ms: 2_000,
+      max_input_bytes: 65_536,
+      max_output_bytes: 65_536
+    }
+
+    %{directory: dir, plan: plan}
+  end
+
+  defp write_launcher_response(launcher, operation, payload) do
+    File.write!(Path.join(launcher.directory, operation <> ".reply"), Jason.encode!(payload))
+  end
+
+  defp read_launcher_request(launcher, operation) do
+    launcher.directory |> Path.join(operation <> ".request") |> File.read!() |> Jason.decode!()
+  end
+
+  defp private_directory(root, name) do
+    path = Path.join(root, name)
+    File.mkdir!(path)
+    File.chmod!(path, 0o700)
+    path
+  end
+
+  defp intent_for(candidate, key) do
+    data = {:delivery_cycle_v1, @repo, @target, candidate.base, candidate.head, candidate.tree, candidate.changesets}
+    id = :crypto.hash(:sha256, :erlang.term_to_binary(data, [:deterministic])) |> Base.encode16(case: :lower)
+    %{id: id, candidate: candidate, validation_key: key}
   end
 
   defp managed_adapters(config) do
