@@ -1,0 +1,161 @@
+defmodule SymphonyElixir.DeliveryCycleTest do
+  use ExUnit.Case, async: true
+
+  alias SymphonyElixir.DeliveryCycle
+
+  @base String.duplicate("a", 40)
+  @head String.duplicate("b", 40)
+  @tree String.duplicate("c", 40)
+  @commit_a String.duplicate("d", 40)
+  @commit_b String.duplicate("e", 40)
+  @scope %{repository: "example/project", target: "integration"}
+  @settings %{mode: :local_first, scope: @scope, batch_size: 2}
+  @snapshot Map.merge(@scope, %{base: @base, head: @head, tree: @tree})
+  @receipt %{snapshot: @snapshot, outcome: :passed, key: "check-1"}
+  @a %{id: "a", commit: @commit_a, paths: ["one"], dependencies: [], priority: 1}
+  @b %{id: "b", commit: @commit_b, paths: ["two"], dependencies: ["a"], priority: 8}
+  @candidate %{base: @base, tree: @tree, head: @head, changesets: [@commit_a, @commit_b]}
+  @state %{base: @base, eligible: [@b, @a], completed: MapSet.new()}
+  @url "https://example.invalid/pull/1"
+
+  test "traditional mode is untouched; invalid settings cannot reach an adapter" do
+    assert :disabled = DeliveryCycle.tick(%{mode: :traditional_pr}, nil)
+    assert {:held, :invalid_settings} = DeliveryCycle.tick(nil, nil)
+    assert {:held, :invalid_settings} = DeliveryCycle.tick(%{@settings | batch_size: 33}, %{})
+    assert {:held, :invalid_settings} = DeliveryCycle.tick(%{@settings | scope: %{@scope | target: ""}}, %{})
+    assert {:held, :invalid_settings} = DeliveryCycle.tick(@settings, %{})
+  end
+
+  test "runs one exact planned batch and claims only after a matching validation receipt" do
+    assert {:published, @url} = DeliveryCycle.tick(@settings, adapters())
+    assert_received {:load, @scope, 128}
+    assert_received {:prepare, @scope, @base, [@commit_a, @commit_b]}
+    assert_received {:validate, @scope, @candidate}
+    assert_received {:claim, @scope, %{id: id, validation_key: "check-1", candidate: @candidate}}
+    assert_received {:publish, @scope, %{id: ^id}}
+    assert_received {:finish, @scope, %{id: ^id}, {:accepted, @url}}
+    refute_received {:publish, _, _}
+    refute_received {:reconcile, _, _}
+  end
+
+  test "a lost response is reconciled read-only and never re-published on the next tick" do
+    assert {:held, :publication_unconfirmed} = DeliveryCycle.tick(@settings, adapters(publish: :unknown))
+    assert_received {:claim, @scope, intent}
+    assert_received {:publish, @scope, ^intent}
+    refute_received {:finish, _, _, _}
+
+    assert {:published, @url} = DeliveryCycle.tick(@settings, adapters(load: {:pending, intent}))
+    assert_received {:reconcile, @scope, ^intent}
+    refute_received {:publish, _, _}
+
+    assert {:held, :pending_intent_unverified} =
+             DeliveryCycle.tick(@settings, adapters(load: {:pending, %{intent | id: @base}}))
+
+    assert {:held, :pending_intent_unverified} = DeliveryCycle.tick(@settings, adapters(load: {:pending, nil}))
+  end
+
+  test "an existing exact claim is read-only; new evidence cannot mint another write" do
+    assert {:held, :publication_unconfirmed} = DeliveryCycle.tick(@settings, adapters(publish: :unknown))
+    assert_received {:claim, @scope, existing}
+    assert_received {:publish, @scope, ^existing}
+
+    assert {:published, @url} =
+             DeliveryCycle.tick(
+               @settings,
+               adapters(claim: {:existing, existing}, validate: {:ok, %{@receipt | key: "check-2"}})
+             )
+
+    assert_received {:reconcile, @scope, ^existing}
+    refute_received {:publish, _, _}
+
+    assert {:held, :claim_unconfirmed} =
+             DeliveryCycle.tick(@settings, adapters(claim: {:existing, %{existing | id: @base}}))
+  end
+
+  test "records conclusive exclusions without claiming or publishing" do
+    routes = [%{id: "b", commit: @commit_b, kind: :interaction, log_ref: "artifact-1"}]
+    assert :failures_recorded = DeliveryCycle.tick(@settings, adapters(validate: {:failed, routes}))
+    assert_received {:record, @scope, @candidate, ^routes}
+
+    for wrong <- [
+          [%{id: "b", commit: @commit_a, kind: :fails_alone}],
+          [%{id: "b", commit: @commit_b, kind: :unknown}],
+          routes ++ routes
+        ] do
+      assert {:held, :failure_routing_unconfirmed} = DeliveryCycle.tick(@settings, adapters(validate: {:failed, wrong}))
+    end
+
+    assert {:held, :failure_routing_unconfirmed} =
+             DeliveryCycle.tick(@settings, adapters(validate: {:failed, routes}, record: {:error, :unavailable}))
+
+    refute_received {:claim, _, _}
+    refute_received {:publish, _, _}
+  end
+
+  test "target drift and refusal are explicit; unreadable evidence holds" do
+    for verdict <- [:stale, :rejected] do
+      assert ^verdict = DeliveryCycle.tick(@settings, adapters(publish: verdict))
+      assert_received {:finish, @scope, _, ^verdict}
+    end
+
+    for args <- [
+          [finish: {:error, :unavailable}],
+          [publish: :stale, finish: {:error, :unavailable}],
+          [publish: {:accepted, ""}]
+        ] do
+      assert {:held, :publication_unconfirmed} = DeliveryCycle.tick(@settings, adapters(args))
+    end
+  end
+
+  test "unavailable inventory, preparation, validation and store do not reach publication" do
+    assert :idle = DeliveryCycle.tick(@settings, adapters(load: {:ready, %{@state | eligible: []}}))
+
+    for {options, reason} <- [
+          {[load: {:error, :unavailable}], :state_unavailable},
+          {[load: {:ready, %{}}], :invalid_inventory},
+          {[load: {:ready, %{@state | base: "old"}}], :invalid_inventory},
+          {[load: {:ready, %{@state | eligible: [@a, @a]}}], :invalid_inventory},
+          {[prepare: {:error, :conflict}], :candidate_unverified},
+          {[prepare: {:ok, %{@candidate | tree: "not-an-object"}}], :candidate_unverified},
+          {[prepare: {:ok, Map.delete(@candidate, :head)}], :candidate_unverified},
+          {[validate: {:error, :unavailable}], :validation_unconfirmed},
+          {[validate: {:ok, %{@receipt | snapshot: %{@snapshot | base: @tree}}}], :validation_unconfirmed},
+          {[validate: {:ok, %{@receipt | key: ""}}], :validation_unconfirmed},
+          {[claim: {:error, :unavailable}], :claim_unconfirmed}
+        ] do
+      assert {:held, ^reason} = DeliveryCycle.tick(@settings, adapters(options))
+    end
+
+    refute_received {:publish, _, _}
+  end
+
+  defp adapters(opts \\ []) do
+    receiver = self()
+
+    %{
+      load: fn scope, limit -> report(receiver, {:load, scope, limit}, opts, :load, {:ready, @state}) end,
+      prepare: fn scope, base, list ->
+        report(receiver, {:prepare, scope, base, list}, opts, :prepare, {:ok, @candidate})
+      end,
+      validate: fn scope, candidate ->
+        report(receiver, {:validate, scope, candidate}, opts, :validate, {:ok, @receipt})
+      end,
+      record_failures: fn scope, candidate, routes ->
+        report(receiver, {:record, scope, candidate, routes}, opts, :record, :ok)
+      end,
+      claim: fn scope, intent -> report(receiver, {:claim, scope, intent}, opts, :claim, :claimed) end,
+      publish: fn scope, intent -> report(receiver, {:publish, scope, intent}, opts, :publish, {:accepted, @url}) end,
+      reconcile: fn scope, intent ->
+        report(receiver, {:reconcile, scope, intent}, opts, :reconcile, {:accepted, @url})
+      end,
+      finish: fn scope, intent, verdict ->
+        report(receiver, {:finish, scope, intent, verdict}, opts, :finish, :ok)
+      end
+    }
+  end
+
+  defp report(receiver, event, opts, key, default) do
+    send(receiver, event)
+    Keyword.get(opts, key, default)
+  end
+end
