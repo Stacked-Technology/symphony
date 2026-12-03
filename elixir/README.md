@@ -114,6 +114,9 @@ publisher_pid}`. Call the coordinator's `publish/4` with the admission key, exac
 candidate, and tree. The [locked-ref fixture](test/fixtures/github_release_publisher/README.md)
 includes the offline test command and the live reviewer handoff.
 
+For protected tagged releases and digest-based component promotion or rollback,
+configure the separate [trusted release workflow](docs/release-workflow.md).
+
 ## Configuration
 
 Pass a custom workflow file path to `./bin/symphony` when starting the service:
