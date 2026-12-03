@@ -15,6 +15,7 @@ defmodule SymphonyElixir.GitHub.OperatorBatchProgress do
   """
 
   alias SymphonyElixir.GitHub.{BranchName, OperatorRelease}
+  alias SymphonyElixir.ReleaseMergeJournal
 
   @type candidate :: %{
           repository: String.t(),
@@ -60,6 +61,36 @@ defmodule SymphonyElixir.GitHub.OperatorBatchProgress do
     end
   catch
     _, _ -> {:hold, :observation_or_write_uncertain}
+  end
+
+  @doc """
+  Prove the exact unmerged candidate is stale. Two matching fresh observations
+  must agree on the moved target, and the exact merge slot must never have
+  been dispatched. An ambiguous merge claim must reconcile before any rebuild.
+  """
+  @spec stale_base(term(), term(), GenServer.server(), term()) :: {:ok, String.t()} | :hold
+  def stale_base(settings, candidate, journal, adapters) do
+    with true <- valid?(settings, candidate, adapters),
+         {:ok, base} <- moved_base(adapters, candidate),
+         {:ok, ^base} <- moved_base(adapters, candidate),
+         intent <- Map.put(candidate, :mode, Map.get(settings, :mode, :squash)),
+         {:ok, :unclaimed} <- ReleaseMergeJournal.lookup(journal, intent) do
+      {:ok, base}
+    else
+      _ -> :hold
+    end
+  catch
+    _, _ -> :hold
+  end
+
+  defp moved_base(adapters, candidate) do
+    case adapters.read.(candidate) do
+      {:ok, %{candidate: ^candidate, state: phase, current_base: base}} when phase in [:draft, :ready] ->
+        if sha?(base) and base != candidate.base, do: {:ok, base}, else: :hold
+
+      _ ->
+        :hold
+    end
   end
 
   defp advance({:ok, :draft, observation}, _settings, candidate, _journal, adapters) do

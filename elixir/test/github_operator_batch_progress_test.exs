@@ -193,6 +193,20 @@ defmodule SymphonyElixir.GitHub.OperatorBatchProgressTest do
     refute_received {:github, "PUT"}
   end
 
+  test "stale recovery requires two exact open reads and a never-dispatched merge slot", %{tmp_dir: dir, adapters: adapters} do
+    {:ok, journal} = ReleaseMergeJournal.start_link(Path.join(dir, "release.dets"))
+    moved = observation(:draft, @other)
+    stale = fn a -> OperatorBatchProgress.stale_base(@settings, @candidate, journal, a) end
+    reads = fn expected -> stale.(with_reads(adapters, expected)) end
+    assert {:ok, @other} == reads.([moved, moved])
+    assert :hold == reads.([moved, :unknown])
+    assert :hold == reads.([observation(:ready)])
+    assert :hold == reads.([observation(:merged)])
+    assert :hold == stale.(%{adapters | read: fn _ -> throw(:offline) end})
+    assert {:ok, :dispatch} == ReleaseMergeJournal.claim(journal, Map.put(@candidate, :mode, :merge))
+    assert :hold == reads.([moved, moved])
+  end
+
   defp merged_pr do
     %{
       "number" => 17,
