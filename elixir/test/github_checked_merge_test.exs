@@ -70,12 +70,25 @@ defmodule SymphonyElixir.GitHub.CheckedMergeTest do
     assert {:error, :merge_unconfirmed} = CheckedMerge.run(@options, @receipt, request)
   end
 
+  test "a restarted coordinator verifies the recorded merge without attempting a second write" do
+    prior = Map.merge(@open_pr, %{"state" => "closed", "merged" => true, "merge_commit_sha" => @merged})
+    request = transport(self(), %{initial: prior})
+    assert {:ok, @merged} = CheckedMerge.run(@options, @receipt, request)
+
+    request = transport(self(), %{initial: prior, result_tree: @base})
+    assert {:error, :merge_unconfirmed} = CheckedMerge.run(@options, @receipt, request)
+
+    request = transport(self(), %{initial: Map.put(prior, "merged", false)})
+    assert {:error, :stale_or_unverified_candidate} = CheckedMerge.run(@options, @receipt, request)
+    refute_received {:write, _, _}
+  end
+
   defp transport(test, opts) do
     seen = :atomics.new(1, [])
 
     fn
       :get, @pr, nil ->
-        if :atomics.get(seen, 1) == 0, do: {:ok, @open_pr}, else: {:ok, %{"merged" => Map.get(opts, :merged, true), "merge_commit_sha" => @merged}}
+        if :atomics.get(seen, 1) == 0, do: {:ok, Map.get(opts, :initial, @open_pr)}, else: {:ok, %{"merged" => Map.get(opts, :merged, true), "merge_commit_sha" => @merged}}
 
       :get, @scope <> "/git/commits/" <> @head, nil ->
         {:ok, @candidate}
