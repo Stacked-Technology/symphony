@@ -103,6 +103,16 @@ chmod +x ./symphony-v0.0.1-macos_arm64
 ./symphony-v0.0.1-macos_arm64 ./WORKFLOW.md
 ```
 
+## Opt-in GitHub release pull requests
+
+In a separate trusted runtime, start `SymphonyElixir.GitHub.ReleasePublisher`
+with `repository`, `target`, `candidate_namespace`, `actor_id`, an absolute
+`journal` path, and an injected `transport: {module, context}`. Start
+`SymphonyElixir.ReleaseCoordinator` with the same repository and target, the
+trusted validation reader, and `publisher: {SymphonyElixir.GitHub.ReleasePublisher,
+publisher_pid}`. Call the coordinator's `publish/4` with the admission key, exact
+candidate, and tree. See the [fixture and handoff procedure](../docs/agent-native-delivery.md#prove-the-github-publisher).
+
 ## Configuration
 
 Pass a custom workflow file path to `./bin/symphony` when starting the service:
