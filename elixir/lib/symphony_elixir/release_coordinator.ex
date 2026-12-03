@@ -66,8 +66,12 @@ defmodule SymphonyElixir.ReleaseCoordinator do
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
 
   @spec publish(GenServer.server(), Admission.key(), Admission.candidate(), String.t()) :: result()
-  def publish(server, validation_key, candidate, tree) do
-    GenServer.call(server, {:publish, validation_key, candidate, tree})
+  def publish(server, validation_key, candidate, tree), do: publish(server, validation_key, candidate, tree, 5_000)
+
+  @doc "Publish with a bounded timeout suitable for a locally configured transport."
+  @spec publish(GenServer.server(), Admission.key(), Admission.candidate(), String.t(), 1..30_000) :: result()
+  def publish(server, validation_key, candidate, tree, timeout) when is_integer(timeout) and timeout in 1..30_000 do
+    GenServer.call(server, {:publish, validation_key, candidate, tree}, timeout)
   end
 
   @impl true
