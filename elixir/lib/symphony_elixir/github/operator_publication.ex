@@ -42,14 +42,14 @@ defmodule SymphonyElixir.GitHub.OperatorPublication do
     table = :ets.new(__MODULE__, [:set, :protected])
     request = fn method, path, body -> request(table, method, path, body) end
 
-    case PendingBatchPr.start_link(Keyword.merge(scope, journal: opts[:journal], request: request)) do
+    case start_child(PendingBatchPr, Keyword.merge(scope, journal: opts[:journal], request: request)) do
       {:ok, journal} ->
         git = %{repository: opts[:repository], target: opts[:target], namespace: opts[:candidate_namespace]}
         cli = scope ++ Keyword.take(opts, [:gh_path, :runner, :timeout_ms])
         {:ok, %{git: git, adapters: opts[:candidate_ref], cli: cli, table: table, journal: journal}}
 
-      error ->
-        {:stop, error}
+      {:error, reason} ->
+        {:stop, reason}
     end
   end
 
@@ -99,8 +99,17 @@ defmodule SymphonyElixir.GitHub.OperatorPublication do
     end
   end
 
+  # Failed child init must be returned as an error rather than asynchronously
+  # killing the operator. Successfully started children stay linked.
+  defp start_child(module, opts) do
+    with {:ok, pid} = started <- GenServer.start(module, opts) do
+      Process.link(pid)
+      started
+    end
+  end
+
   defp with_cli(opts, write, fun) do
-    case OperatorDraftCli.start_link(Keyword.put(opts, :allow_create, write)) do
+    case start_child(OperatorDraftCli, Keyword.put(opts, :allow_create, write)) do
       {:ok, cli} ->
         try do
           fun.(OperatorDraftCli.transport(cli))

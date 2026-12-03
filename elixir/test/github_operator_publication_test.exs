@@ -77,6 +77,31 @@ defmodule SymphonyElixir.GitHub.OperatorPublicationTest do
     GenServer.stop(server)
   end
 
+  test "reports an absent owner and refuses an invalid journal", %{opts: opts} do
+    assert {:error, :unknown} = OperatorPublication.publish(:missing_publication_owner, @snapshot)
+
+    assert {:error, :invalid_pending_batch_pr_options} =
+             GenServer.start(OperatorPublication, Keyword.put(opts, :journal, "relative.dets"))
+  end
+
+  test "malformed snapshot cannot start a CLI or write", %{data: data, opts: opts} do
+    {:ok, server} = OperatorPublication.start_link(opts)
+    assert {:error, :invalid_operator_draft_cli_options} = OperatorPublication.publish(server, %{@snapshot | head: "bad"})
+    assert %{create: 0, post: 0} = Agent.get(data, & &1)
+    GenServer.stop(server)
+  end
+
+  test "the draft journal transport rejects all reads and writes outside an active scope", %{opts: opts} do
+    {:ok, server} = OperatorPublication.start_link(opts)
+    # Inspect the composed adapter, then invoke the same callback the draft
+    # journal uses to verify an idle or expired scope is closed.
+    %{journal: journal} = :sys.get_state(server)
+    %{request: request} = :sys.get_state(journal)
+    assert {:error, :out_of_scope} = request.(:get, @pulls, nil)
+    assert {:error, :out_of_scope} = request.(:post, @pulls, %{})
+    GenServer.stop(server)
+  end
+
   defp git(data) do
     %{
       base: fn @repo, @target -> Agent.get(data, &{:ok, &1.base}) end,
