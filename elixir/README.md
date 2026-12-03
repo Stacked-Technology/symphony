@@ -111,7 +111,8 @@ with `repository`, `target`, `candidate_namespace`, `actor_id`, an absolute
 `SymphonyElixir.ReleaseCoordinator` with the same repository and target, the
 trusted validation reader, and `publisher: {SymphonyElixir.GitHub.ReleasePublisher,
 publisher_pid}`. Call the coordinator's `publish/4` with the admission key, exact
-candidate, and tree. See the [fixture and handoff procedure](../docs/agent-native-delivery.md#prove-the-github-publisher).
+candidate, and tree. The [locked-ref fixture](test/fixtures/github_release_publisher/README.md)
+includes the offline test command and the live reviewer handoff.
 
 ## Configuration
 
