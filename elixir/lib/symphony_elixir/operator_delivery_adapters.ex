@@ -16,6 +16,8 @@ defmodule SymphonyElixir.OperatorDeliveryAdapters do
 
   alias SymphonyElixir.{
     BatchCandidate,
+    ChangesetInventory,
+    ChangesetStore,
     DeliveryCycle,
     ManagedValidation,
     TrustedAdapterCommand,
@@ -50,6 +52,16 @@ defmodule SymphonyElixir.OperatorDeliveryAdapters do
   results fall back to the external launcher or invent task failures. The
   approved command must exit 1 only for a confirmed test assertion failure;
   other nonzero statuses are not used to blame changesets.
+
+  Set `:changeset_inventory` to a trusted ChangesetStore handle to read
+  admitted commit objects and changed paths from its local bare repository.
+  In this mode the launcher ready envelope carries `base`, `admitted`
+  (rows with `id`, `dependencies`, `priority`, and either a `key` or an
+  approved `worker` attempt identity), `excluded` and `completed`.
+  It must supply only durable admission decisions. A verified local success
+  hook may additionally report an imported `completed_commit` on a worker
+  row so the intake and next candidate pickup require no manual commit list.
+  Pending intents use the unchanged read-only reconciliation path.
   """
   @spec build(term(), term()) :: result()
   def build(settings, plan), do: build(settings, plan, &TrustedAdapterCommand.run/3)
@@ -89,7 +101,7 @@ defmodule SymphonyElixir.OperatorDeliveryAdapters do
     run = fn scope, operation, payload -> run(settings, plan, command, scope, operation, payload) end
 
     %{
-      load: fn scope, limit -> load(run, scope, limit) end,
+      load: fn scope, limit -> load(run, scope, limit, Map.get(settings, :changeset_inventory)) end,
       prepare: fn scope, base, changesets -> prepare(settings, scope, base, changesets) end,
       validate: validation(settings, run),
       record_failures: fn scope, candidate, routes -> failures(run, scope, candidate, routes) end,
@@ -100,11 +112,10 @@ defmodule SymphonyElixir.OperatorDeliveryAdapters do
     }
   end
 
-  defp load(run, scope, limit) when is_integer(limit) and limit in 1..128 do
+  defp load(run, scope, limit, store) when is_integer(limit) and limit in 1..128 do
     case run.(scope, "delivery_load", %{"limit" => limit}) do
-      {:ok, %{"status" => "ready", "base" => base, "eligible" => eligible, "completed" => completed} = result}
-      when map_size(result) == 5 ->
-        inventory(base, eligible, completed, limit)
+      {:ok, %{"status" => "ready"} = result} ->
+        ready_inventory(result, scope, limit, store)
 
       {:ok, %{"status" => "pending", "intent" => intent} = result} when map_size(result) == 3 ->
         with {:ok, decoded} <- decode_intent(intent), do: {:pending, decoded}
@@ -114,7 +125,18 @@ defmodule SymphonyElixir.OperatorDeliveryAdapters do
     end
   end
 
-  defp load(_, _, _), do: {:error, :unverified}
+  defp load(_, _, _, _), do: {:error, :unverified}
+
+  defp ready_inventory(
+         %{"base" => base, "eligible" => eligible, "completed" => completed} = result,
+         _scope,
+         limit,
+         nil
+       )
+       when map_size(result) == 5,
+       do: inventory(base, eligible, completed, limit)
+
+  defp ready_inventory(result, scope, limit, store), do: ChangesetInventory.load(store, scope, result, limit)
 
   defp inventory(base, eligible, complete, limit)
        when is_list(eligible) and length(eligible) <= limit and is_list(complete) and length(complete) <= 2048 do
@@ -468,10 +490,15 @@ defmodule SymphonyElixir.OperatorDeliveryAdapters do
 
   defp settings?(%{repository: repo, target: target, candidate_namespace: ns, actor_id: actor} = settings) do
     repo?(repo) and branches?(target, ns) and is_integer(actor) and actor > 0 and local_settings?(settings) and
-      validation_settings?(settings)
+      validation_settings?(settings) and inventory_settings?(settings)
   end
 
   defp settings?(_), do: false
+
+  defp inventory_settings?(%{repository: repository, changeset_inventory: %ChangesetStore{repository: repository}}),
+    do: true
+
+  defp inventory_settings?(settings), do: not Map.has_key?(settings, :changeset_inventory)
 
   defp validation_settings?(%{checkout: operator, managed_validation: %{settings: managed, job: builder}}) do
     with %{launch: %{checkout: checkout}, components: _, suites: _, global_paths: _} <- managed,

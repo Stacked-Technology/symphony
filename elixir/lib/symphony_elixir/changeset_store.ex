@@ -19,6 +19,8 @@ defmodule SymphonyElixir.ChangesetStore do
   The caller owns qualification, validation, and any action after recovery.
   """
 
+  alias SymphonyElixir.GitHub.BranchName
+
   @enforce_keys [:git_dir, :repository]
   defstruct [:git_dir, :repository]
 
@@ -55,6 +57,88 @@ defmodule SymphonyElixir.ChangesetStore do
     else
       _ -> {:error, :invalid_store}
     end
+  end
+
+  @doc "Check the exact local mirror target, refusing symbolic refs and prefix matches."
+  @spec verify_target(t(), map(), String.t()) :: :ok | {:error, :target_unverified}
+  def verify_target(%__MODULE__{repository: repository} = store, %{repository: repository, target: target}, base) do
+    if BranchName.valid?(target) and oid?(base) do
+      ref = "refs/heads/" <> target
+
+      with {:ok, output} <-
+             git(store, ["for-each-ref", "--count=2", "--format=%(refname) %(objectname) %(symref)", ref]),
+           [^ref, ^base] <- String.split(output),
+           {:ok, _tree} <- exact_tree(store, base) do
+        :ok
+      else
+        _ -> {:error, :target_unverified}
+      end
+    else
+      {:error, :target_unverified}
+    end
+  end
+
+  def verify_target(_, _, _), do: {:error, :target_unverified}
+
+  @doc """
+  Resolve admitted worker attempt identities against retained submissions in this exact scope.
+  An absent attempt has not finished intake; two submissions for one active attempt are ambiguous.
+  """
+  @spec submitted_workers(t(), map(), String.t(), MapSet.t(String.t())) ::
+          {:ok, %{optional(String.t()) => key()}} | {:error, :changeset_unverified}
+  def submitted_workers(%__MODULE__{repository: repo} = store, %{repository: repo, target: target}, base, %MapSet{} = workers)
+      when is_binary(target) do
+    ref = "refs/heads/" <> target
+
+    case recover_kind(store, :changesets) do
+      {:ok, records} -> Enum.reduce_while(records, {:ok, %{}}, &match_submission(&1, &2, {ref, base, workers}))
+      _ -> {:error, :changeset_unverified}
+    end
+  end
+
+  def submitted_workers(_, _, _, _), do: {:error, :changeset_unverified}
+
+  defp match_submission({key, %{target: ref, base: base, worker: worker}}, {:ok, matches}, {ref, base, workers}) do
+    if MapSet.member?(workers, worker), do: unique_submission(matches, worker, key), else: {:cont, {:ok, matches}}
+  end
+
+  defp match_submission(_, acc, _), do: {:cont, acc}
+
+  defp unique_submission(matches, worker, key) do
+    if Map.has_key?(matches, worker),
+      do: {:halt, {:error, :changeset_unverified}},
+      else: {:cont, {:ok, Map.put(matches, worker, key)}}
+  end
+
+  @doc "Return exact retained commit paths, including both names of renamed files, after checking scope."
+  @spec inventoried_changeset(t(), key(), map(), String.t()) ::
+          {:ok, changeset(), [String.t()]} | {:error, :changeset_unverified}
+  def inventoried_changeset(store, key, %{repository: repository, target: target}, base) do
+    with {:ok, %{repository: ^repository, target: ref, base: ^base, head: head} = record} <-
+           fetch_changeset(store, key),
+         true <- ref == "refs/heads/" <> target,
+         {:ok, _} <- checked_tree(store, record),
+         {:ok, output} <- git(store, ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-only", "-z", base, head, "--"]),
+         {:ok, paths} <- parse_paths(output) do
+      {:ok, record, paths}
+    else
+      _ -> {:error, :changeset_unverified}
+    end
+  end
+
+  defp parse_paths(output) do
+    with ["" | reversed] <- Enum.reverse(:binary.split(output, <<0>>, [:global])),
+         true <- length(reversed) <= 2048 and Enum.all?(reversed, &inventory_path?/1) do
+      {:ok, Enum.reverse(reversed)}
+    else
+      _ -> {:error, :invalid_paths}
+    end
+  end
+
+  defp inventory_path?(path) do
+    byte_size(path) in 1..4096 and String.valid?(path) and
+      not String.contains?(path, ["\\", "\r", "\n"]) and
+      not Enum.any?(String.split(path, "/"), &(&1 in ["", ".", ".."]))
   end
 
   @spec intake(t(), submission()) :: {:ok, key()} | failure()
