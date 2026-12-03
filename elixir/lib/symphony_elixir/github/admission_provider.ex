@@ -180,7 +180,7 @@ defmodule SymphonyElixir.GitHub.AdmissionProvider do
   end
 
   defp find_run(config, key, candidate) do
-    query = URI.encode_query(%{event: "workflow_dispatch", branch: config.workflow_branch, per_page: @page_size})
+    query = URI.encode_query(branch: config.workflow_branch, event: "workflow_dispatch", per_page: @page_size)
     title = title(key, candidate)
 
     with {:ok, %{"total_count" => count, "workflow_runs" => runs}}
