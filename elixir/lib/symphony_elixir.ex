@@ -19,7 +19,7 @@ defmodule SymphonyElixir.Application do
 
   use Application
 
-  alias SymphonyElixir.DeliveryBoot
+  alias SymphonyElixir.{DeliveryBoot, OperatorDeliveryRuntime}
 
   @dialyzer {:nowarn_function, start_burrito_cli: 0}
 
@@ -37,7 +37,10 @@ defmodule SymphonyElixir.Application do
   def start_runtime do
     delivery_config = Application.get_env(:symphony_elixir, :delivery_loops)
 
-    with {:ok, delivery_children} <- DeliveryBoot.child_specs(delivery_config) do
+    operator_config = Application.get_env(:symphony_elixir, :operator_delivery)
+
+    with {:ok, existing} <- DeliveryBoot.child_specs(delivery_config),
+         {:ok, delivery_children} <- OperatorDeliveryRuntime.child_specs(operator_config, existing) do
       :ok = SymphonyElixir.LogFile.configure()
 
       children = [
