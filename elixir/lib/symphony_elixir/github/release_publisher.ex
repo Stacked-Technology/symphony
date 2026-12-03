@@ -58,8 +58,10 @@ defmodule SymphonyElixir.GitHub.ReleasePublisher do
 
   @impl GenServer
   def init(opts) do
-    with %{repository: repo, target: target, candidate_namespace: namespace, actor_id: actor, transport: {module, _}, journal: path} = settings <-
-           Map.new(opts),
+    settings = Map.new(opts)
+
+    with %{repository: repo, target: target, candidate_namespace: namespace, actor_id: actor} <- settings,
+         %{transport: {module, _}, journal: path} <- settings,
          true <- repository?(repo) and branch?(target) and branch?(namespace),
          false <- target == namespace or String.starts_with?(target, namespace <> "/"),
          true <- is_integer(actor) and actor > 0 and transport?(module),
@@ -114,32 +116,35 @@ defmodule SymphonyElixir.GitHub.ReleasePublisher do
     if sha?(actual) and actual != expected, do: {:error, :stale}, else: {:error, :unknown}
   end
 
-  defp publish_request(
-         state,
-         %{idempotency_key: key, snapshot: %{repository: repo, target: target, base: base, head: head, tree: tree} = snapshot, validation: receipt}
-       )
-       when map_size(snapshot) == 5 do
-    candidate = Map.delete(snapshot, :tree)
-
-    with true <- repo == state.repository and target == state.target and Enum.all?([base, head, tree], &sha?/1),
+  defp publish_request(state, %{idempotency_key: key, snapshot: snapshot, validation: receipt}) do
+    with %{repository: repo, target: target, base: base, head: head, tree: tree} <- snapshot,
+         true <- map_size(snapshot) == 5 and repo == state.repository and target == state.target,
+         true <- Enum.all?([base, head, tree], &sha?/1),
+         candidate = Map.delete(snapshot, :tree),
          true <- key == publication_key(snapshot) and accepted_receipt?(receipt, candidate) do
-      branch = candidate_ref(state, head)
-      {module, context} = state.transport
-
-      module.with_frozen_refs(context, repo, %{target => base, branch => head}, fn ->
-        with {:ok, ^snapshot} <- observe(state, candidate) do
-          reconcile(state, request_body(snapshot, branch, key), snapshot)
-        else
-          {:ok, _other} -> {:error, :stale}
-          error -> error
-        end
-      end)
+      with_publication_scope(state, snapshot, candidate, key)
     else
-      false -> {:error, :rejected}
+      _ -> {:error, :rejected}
     end
   end
 
   defp publish_request(_state, _request), do: {:error, :rejected}
+
+  defp with_publication_scope(state, snapshot, candidate, key) do
+    %{repository: repo, target: target, base: base, head: head} = snapshot
+    branch = candidate_ref(state, head)
+    {module, context} = state.transport
+    callback = fn -> reconcile_snapshot(state, candidate, snapshot, request_body(snapshot, branch, key)) end
+    module.with_frozen_refs(context, repo, %{target => base, branch => head}, callback)
+  end
+
+  defp reconcile_snapshot(state, candidate, snapshot, body) do
+    case observe(state, candidate) do
+      {:ok, ^snapshot} -> reconcile(state, body, snapshot)
+      {:ok, _other} -> {:error, :stale}
+      error -> error
+    end
+  end
 
   defp accepted_receipt?(%{candidate: candidate, outcome: :passed, key: key, attempt: attempt, evidence: evidence}, candidate) do
     Enum.all?([key, attempt, evidence], &(is_binary(&1) and byte_size(&1) > 0))
@@ -166,7 +171,7 @@ defmodule SymphonyElixir.GitHub.ReleasePublisher do
   defp reconcile(state, body, snapshot) do
     [owner, _repo] = String.split(state.repository, "/", parts: 2)
     branch = body["head"]
-    query = URI.encode_query(state: "all", head: "#{owner}:#{branch}", per_page: @page_size)
+    query = URI.encode_query(state: "all", head: "#{owner}:#{branch}", base: snapshot.target, per_page: @page_size)
 
     case get(state, "/pulls?" <> query) do
       {:ok, []} -> create_once(state, body, snapshot, {state.repository, branch})
@@ -194,8 +199,10 @@ defmodule SymphonyElixir.GitHub.ReleasePublisher do
          "head" => %{"sha" => head, "ref" => branch, "repo" => %{"full_name" => repo}}
        })
        when is_integer(number) and number > 0 and status in ["open", "closed"] do
-    if actor == state.actor_id and repo == snapshot.repository and base == snapshot.base and head == snapshot.head and
-         target == snapshot.target and branch == body["head"] and text == body["body"] do
+    scope = {actor, repo, target, base, head}
+    expected = {state.actor_id, snapshot.repository, snapshot.target, snapshot.base, snapshot.head}
+
+    if scope == expected and branch == body["head"] and text == body["body"] do
       {:ok, "https://github.com/#{repo}/pull/#{number}"}
     else
       {:error, :unknown}

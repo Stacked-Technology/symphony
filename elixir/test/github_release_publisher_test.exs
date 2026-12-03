@@ -98,10 +98,14 @@ defmodule SymphonyElixir.GitHub.ReleasePublisherTest do
              on_guard: %{},
              reply: :issued,
              pulls: @pulls,
-             query: %{"state" => "all", "head" => "example:#{@branch}", "per_page" => "100"},
+             query: %{"state" => "all", "head" => "example:#{@branch}", "base" => @target, "per_page" => "100"},
              pr: pr(),
              prs: [],
-             reads: %{@base_path => branch(@target, @base), @head_path => branch(@branch, @head), @commit_path => commit(@tree)}
+             reads: %{
+               @base_path => branch(@target, @base),
+               @head_path => branch(@branch, @head),
+               @commit_path => commit(@tree)
+             }
            }
          end}
       )
@@ -248,7 +252,14 @@ defmodule SymphonyElixir.GitHub.ReleasePublisherTest do
   end
 
   defp start_coordinator(publisher, receipt) do
-    start_supervised!({ReleaseCoordinator, [repository: @repo, target: @target, publisher: {ReleasePublisher, publisher}, read_validation: fn @validation_key -> {:passed, receipt} end]})
+    opts = [
+      repository: @repo,
+      target: @target,
+      publisher: {ReleasePublisher, publisher},
+      read_validation: fn @validation_key -> {:passed, receipt} end
+    ]
+
+    start_supervised!({ReleaseCoordinator, opts})
   end
 
   defp restart_publisher(opts) do
