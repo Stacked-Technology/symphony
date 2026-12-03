@@ -21,8 +21,7 @@ defmodule SymphonyElixir.OperatorDeliveryAdapters do
     DeliveryCycle,
     ManagedValidation,
     TrustedAdapterCommand,
-    ValidationReuse,
-    ValidationScope
+    ValidationReuse
   }
 
   alias SymphonyElixir.GitHub.{BranchName, OperatorBatchRead, OperatorPublication}
@@ -46,8 +45,8 @@ defmodule SymphonyElixir.OperatorDeliveryAdapters do
   It may stage the exact candidate in the configured isolated checkout.
   The runner, checkout and command must obey LocalValidationWorker's trust
   requirements; do not run candidate-controlled scripts or expose operator
-  files/credentials. The configured suite must be the entire affected
-  deterministic validation plan. Uncertain or broader validation holds the
+  files/credentials. Return `suite` for a single check or `suites` for the
+  complete affected deterministic plan. Uncertain or broader validation holds the
   delivery; a confirmed failure is eligible only for trusted isolation. No
   results fall back to the external launcher or invent task failures. The
   approved command must exit 1 only for a confirmed test assertion failure;
@@ -211,7 +210,7 @@ defmodule SymphonyElixir.OperatorDeliveryAdapters do
     with true <- scope?(settings, scope),
          {:ok, _} <- encode_candidate(candidate),
          {:ok, job} <- builder.(scope, candidate),
-         {:ok, job} <- exact_validation_job(managed, scope, candidate, job, purpose) do
+         {:ok, job} <- exact_validation_job(scope, candidate, job, purpose) do
       managed_verdict(ManagedValidation.run(managed, job), snapshot(scope, candidate))
     else
       _ -> {:error, :unverified}
@@ -223,21 +222,28 @@ defmodule SymphonyElixir.OperatorDeliveryAdapters do
   defp managed_verdict({:passed, %{outcome: :passed, key: key}}, exact),
     do: {:ok, %{snapshot: exact, outcome: :passed, key: key}}
 
-  defp managed_verdict({:failed, %{candidate: %{head: head, tree: tree}, exit_code: 1}}, %{head: head, tree: tree} = exact),
-    do: {:failed, %{snapshot: exact, outcome: :failed, log_ref: nil}}
+  defp managed_verdict({:failed, %{candidate: %{head: head, tree: tree}, exit_code: 1} = evidence}, %{head: head, tree: tree} = exact),
+    do: {:failed, %{snapshot: exact, outcome: :failed, log_ref: Map.get(evidence, :log_ref)}}
 
   defp managed_verdict(_, _), do: {:error, :unverified}
 
-  defp exact_validation_job(managed, scope, %{head: head, tree: tree} = candidate, job, purpose) do
-    with %{candidate: %{head: ^head, tree: ^tree} = source, suite: suite, changed_paths: paths, owner: owner}
+  defp exact_validation_job(scope, %{head: head, tree: tree} = candidate, job, purpose) do
+    with %{candidate: %{head: ^head, tree: ^tree} = source, owner: owner}
          when is_binary(owner) and byte_size(owner) in 1..256 <- job,
          true <- map_size(source) == 2,
-         %{validation_input: %{inputs: inputs} = input} when is_map(inputs) <- job,
-         {:selected, %{suites: [^suite], reuse_candidates: [^suite]}} <-
-           ValidationScope.select(paths, managed.components, managed.suites, managed.global_paths) do
+         %{validation_input: %{inputs: inputs} = input} when is_map(inputs) <- job do
       digest = identity_digest({:managed_delivery_v1, scope, candidate, purpose})
       owner = identity_digest({:managed_owner_v1, scope, candidate, purpose, owner})
-      {:ok, %{job | owner: owner, validation_input: %{input | inputs: Map.put(inputs, "symphony.exact-delivery", digest)}}}
+
+      exact = %{
+        owner: owner,
+        complete: true,
+        cache_scope: scope,
+        fresh: purpose == :final or Map.get(job, :fresh) == true,
+        validation_input: %{input | inputs: Map.put(inputs, "symphony.exact-delivery", digest)}
+      }
+
+      {:ok, Map.merge(job, exact)}
     else
       _ -> {:error, :unverified}
     end

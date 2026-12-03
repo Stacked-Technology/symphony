@@ -110,6 +110,64 @@ defmodule SymphonyElixir.ValidationReceiptStoreTest do
     assert :miss = ValidationReceiptStore.fetch(store, ctx.input, ctx.observed)
   end
 
+  test "authenticates the receipt and measures the exact immutable build artifact before reuse", ctx do
+    source = Path.join(ctx.tmp_dir, "bundle")
+    File.write!(source, "build bytes")
+    digest = ctx.observed["bundle"]
+    blob = Path.join(ctx.root, digest <> ".blob")
+
+    assert {:ok, ^digest} = ValidationReceiptStore.put_artifact(ctx.store, source)
+    assert {:ok, ^digest} = ValidationReceiptStore.put_artifact(ctx.store, source)
+    assert {:ok, "build bytes"} = ValidationReceiptStore.read_artifact(ctx.store, digest)
+    assert :miss = ValidationReceiptStore.fetch_artifacts(ctx.store, ctx.input, ["bundle"])
+    assert {:ok, :stored} = ValidationReceiptStore.put(ctx.store, ctx.input, ctx.observed, ctx.receipt)
+
+    assert {:ok, receipt} = ValidationReceiptStore.fetch_artifacts(ctx.store, ctx.input, ["bundle"])
+    assert receipt == ctx.receipt
+    assert {:error, :artifact_receipt_unverified} = ValidationReceiptStore.fetch_artifacts(ctx.store, ctx.input, ["other"])
+
+    assert {:ok, revoked} = ValidationReceiptStore.open(ctx.root, fn _ -> {:error, :revoked} end)
+    assert {:error, :artifact_receipt_unverified} = ValidationReceiptStore.fetch_artifacts(revoked, ctx.input, ["bundle"])
+
+    File.write!(blob, "corruption!")
+    assert {:error, :artifact_unavailable} = ValidationReceiptStore.read_artifact(ctx.store, digest)
+    assert {:error, :artifact_unavailable} = ValidationReceiptStore.put_artifact(ctx.store, source)
+    assert {:error, :artifact_receipt_unverified} = ValidationReceiptStore.fetch_artifacts(ctx.store, ctx.input, ["bundle"])
+    assert File.read!(blob) == "corruption!"
+
+    File.rm!(blob)
+    assert {:error, :artifact_receipt_unverified} = ValidationReceiptStore.fetch_artifacts(ctx.store, ctx.input, ["bundle"])
+  end
+
+  test "concurrent producers reconcile identical build bytes by digest", ctx do
+    source = Path.join(ctx.tmp_dir, "common-output")
+    File.write!(source, "same bytes")
+    digest = ValidationReuse.digest("same bytes")
+
+    results =
+      1..16
+      |> Task.async_stream(fn _ -> ValidationReceiptStore.put_artifact(ctx.store, source) end, max_concurrency: 16)
+      |> Enum.frequencies()
+
+    assert results == %{{:ok, {:ok, digest}} => 16}
+    assert [digest <> ".blob"] == File.ls!(ctx.root)
+  end
+
+  test "an artifact source must be a regular, unaliased file", ctx do
+    source = Path.join(ctx.tmp_dir, "source")
+    hardlink = Path.join(ctx.tmp_dir, "hardlink")
+    symlink = Path.join(ctx.tmp_dir, "symlink")
+    File.write!(source, <<>>)
+    File.ln!(source, hardlink)
+    File.ln_s!(source, symlink)
+
+    for path <- [ctx.tmp_dir, hardlink, symlink], do: assert({:error, :invalid_artifact} = ValidationReceiptStore.put_artifact(ctx.store, path))
+    assert [] = File.ls!(ctx.root)
+    File.rm!(hardlink)
+    assert {:ok, digest} = ValidationReceiptStore.put_artifact(ctx.store, source)
+    assert {:ok, <<>>} = ValidationReceiptStore.read_artifact(ctx.store, digest)
+  end
+
   defp reach_length(root, length) do
     case length - byte_size(root) do
       0 ->

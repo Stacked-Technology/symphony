@@ -289,9 +289,129 @@ defmodule SymphonyElixir.OperatorDeliveryAdaptersTest do
   end
 
   @tag :tmp_dir
-  test "delivery cycle routes one real test failure and publishes only the freshly validated survivor", %{tmp_dir: root} do
+  test "delivery claims only after the complete affected deterministic plan passes on the exact candidate", %{tmp_dir: root} do
+    fixture = managed_fixture(root)
+    candidate = fixture.retained
+    [commit] = candidate.changesets
+    settings = fixture.settings
+    settings = put_in(settings.suites["verify"], %{components: ["app"], kind: :deterministic})
+    {exe, _} = settings.launch.commands["check"]
+    settings = put_in(settings.launch.commands["verify"], {exe, ["app/expect", "app/expect"]})
+
+    config = put_in(managed_config(fixture).managed_validation.settings, settings)
+    assert @withdrawn == managed_adapters(config).validate.(@scope, candidate)
+    refute_received {:archived, _}
+
+    builder = fn scope, exact ->
+      {:ok, job} = fixture.builder.(scope, exact)
+      {:ok, job |> Map.delete(:suite) |> Map.put(:suites, ["verify", "check"])}
+    end
+
+    config = put_in(config.managed_validation.job, builder)
+    owner = self()
+    row = %{id: "good", commit: commit, paths: ["app/other"], priority: 1, dependencies: []}
+
+    adapters =
+      config
+      |> managed_adapters()
+      |> Map.merge(%{
+        load: fn @scope, _ -> {:ready, %{base: candidate.base, eligible: [row], completed: MapSet.new()}} end,
+        claim: fn @scope, intent ->
+          send(owner, {:claimed, intent})
+          :claimed
+        end,
+        publish: fn @scope, %{candidate: ^candidate} -> {:accepted, @pull} end,
+        finish: fn @scope, %{candidate: ^candidate}, {:accepted, @pull} -> :ok end
+      })
+
+    assert {:published, @pull} = DeliveryCycle.tick(%{mode: :local_first, scope: @scope, batch_size: 2}, adapters)
+
+    assert_receive {:archived,
+                    %{
+                      key: key,
+                      outcome: :passed,
+                      evidence: %{
+                        selected: ["check", "verify"],
+                        suites: [
+                          %{command_id: "check", exit_code: 0, candidate: first},
+                          %{command_id: "verify", exit_code: 0, candidate: second}
+                        ]
+                      }
+                    }}
+
+    assert first == second
+    assert first == Map.take(candidate, [:head, :tree])
+    assert_receive {:claimed, %{candidate: ^candidate, validation_key: ^key}}
+
+    changed =
+      config
+      |> put_in([:managed_validation, :settings, :launch, :commands, "verify"], {exe, ["app/actual", "app/actual"]})
+      |> put_in([:managed_validation, :job], fn scope, exact ->
+        {:ok, job} = builder.(scope, exact)
+        {:ok, %{job | owner: job.owner <> "-changed-command"}}
+      end)
+      |> managed_adapters()
+
+    assert {:ok, %{key: new_key, snapshot: snapshot}} = changed.validate.(@scope, candidate)
+    assert snapshot == exact(candidate)
+    assert_receive {:archived, %{outcome: :passed, key: ^new_key}}
+    assert new_key != key
+    refute_received {:archived, _}
+  end
+
+  @tag :tmp_dir
+  test "managed delivery can reuse a verified artifact, while explicit and final fresh validation bypass reuse", %{tmp_dir: root} do
     fixture = managed_fixture(root)
     config = managed_config(fixture)
+    staging = Path.join(root, "export")
+    File.mkdir!(staging)
+    File.chmod!(staging, 0o700)
+    program = ~s|{ printf "%s", $0 > (ENVIRON["SYMPHONY_VALIDATION_OUTPUT_DIR"] "/bundle") }|
+    command = {fixture_tool(root, "awk"), [program, "app/actual"]}
+    settings = fixture.settings
+    settings = put_in(settings.launch.commands["check"], command)
+    settings = Map.put(settings, :artifact_cache, %{staging_root: staging, outputs: ["bundle"]})
+    runs = :atomics.new(1, [])
+
+    builder = fn scope, candidate ->
+      {:ok, job} = fixture.builder.(scope, candidate)
+      attempt = :atomics.add_get(runs, 1, 1)
+      {:ok, Map.merge(job, %{owner: job.owner <> "-" <> Integer.to_string(attempt), fresh: attempt == 3})}
+    end
+
+    config = %{config | managed_validation: %{settings: settings, job: builder}}
+    callbacks = managed_adapters(config)
+    candidate = fixture.retained
+
+    assert {:ok, %{key: delivery_key} = first} = callbacks.validate.(@scope, candidate)
+    assert_receive {:archived, %{outcome: :passed, key: ^delivery_key, artifacts: %{"bundle" => _}}}
+    assert {:ok, ^first} = callbacks.validate.(@scope, candidate)
+    assert @withdrawn == callbacks.validate.(@scope, candidate)
+    refute_received {:archived, _}
+
+    assert {:ok, validate_subset} = OperatorDeliveryAdapters.isolation_validator(config)
+    assert {:ok, %{key: final_key}} = validate_subset.(@scope, candidate, :final)
+    assert_receive {:archived, %{outcome: :passed, key: ^final_key, artifacts: %{"bundle" => _}}}
+    assert final_key != delivery_key
+    assert @withdrawn == validate_subset.(@scope, candidate, :final)
+  end
+
+  @tag :tmp_dir
+  test "delivery cycle routes one real test failure and publishes only the freshly validated survivor", %{tmp_dir: root} do
+    fixture = managed_fixture(root)
+    logs = Path.join(root, "private-logs")
+    File.mkdir!(logs)
+    File.chmod!(logs, 0o700)
+
+    capture = fn reference, %{exit_code: 1}, output ->
+      File.write(Path.join(logs, reference), output)
+    end
+
+    resolver = fn reference ->
+      if File.regular?(Path.join(logs, reference)), do: "diagnostic-" <> reference
+    end
+
+    config = put_in(managed_config(fixture).managed_validation.settings.launch[:capture_log], capture)
     original = fixture.combined
     retained = fixture.retained
     [good, broken] = original.changesets
@@ -310,7 +430,7 @@ defmodule SymphonyElixir.OperatorDeliveryAdaptersTest do
 
     isolation = %{
       max_validations: 12,
-      evidence: fn @scope, ^original -> {:ok, submissions, %{}} end,
+      evidence: fn @scope, ^original -> {:ok, submissions, resolver} end,
       validate: validate_subset,
       record: fn @scope, ^original, routes ->
         send(owner, {:recorded, routes})
@@ -337,10 +457,12 @@ defmodule SymphonyElixir.OperatorDeliveryAdaptersTest do
     assert_receive {:recorded, [route]}
     assert route.kind == :fails_alone
     assert route.submission == Enum.at(submissions, 1)
-    assert route.log_ref == nil
-    assert_receive {:archived, %{outcome: :failed}}
+    assert_receive {:archived, %{outcome: :failed, evidence: %{log_ref: original_log}}}
     assert_receive {:archived, %{outcome: :passed, key: probe_key}}
-    assert_receive {:archived, %{outcome: :failed}}
+    assert_receive {:archived, %{outcome: :failed, evidence: %{log_ref: subset_log}}}
+    assert route.log_ref == "diagnostic-" <> subset_log
+    assert subset_log != original_log
+    assert File.read!(Path.join(logs, subset_log)) != ""
     assert_receive {:archived, %{outcome: :passed, key: final_key}}
     assert_receive {:claimed, %{candidate: ^retained, validation_key: ^final_key}}
     assert final_key != probe_key
@@ -471,14 +593,17 @@ defmodule SymphonyElixir.OperatorDeliveryAdaptersTest do
       launch: %{
         checkout: checkout,
         owner_uid: File.stat!(checkout).uid,
-        commands: %{"check" => {comparison_tool(root), ["app/actual", "app/expect"]}},
+        commands: %{"check" => {fixture_tool(root, "cmp"), ["app/actual", "app/expect"]}},
         snapshot: &local_snapshot/1,
         timeout_ms: 2_000,
         log_bytes: 512
       },
       archive: fn evidence ->
         send(owner, {:archived, evidence})
-        if evidence.outcome == :passed, do: {:ok, %{}, "trusted:" <> evidence.key}, else: {:ok, :terminal}
+
+        if evidence.outcome == :passed,
+          do: {:ok, Map.get(evidence, :artifacts, %{}), "trusted:" <> evidence.key},
+          else: {:ok, :terminal}
       end,
       components: %{"app" => %{paths: ["app"], depends_on: []}},
       suites: %{"check" => %{components: ["app"], kind: :deterministic}},
@@ -513,15 +638,15 @@ defmodule SymphonyElixir.OperatorDeliveryAdaptersTest do
     pid
   end
 
-  defp comparison_tool(root) do
-    executable = System.find_executable("cmp")
+  defp fixture_tool(root, name) do
+    executable = System.find_executable(name)
 
     case :os.type() do
       {:unix, :darwin} ->
         executable
 
       _ ->
-        copy = Path.join(root, "trusted-cmp")
+        copy = Path.join(root, "trusted-" <> name)
         File.cp!(executable, copy)
         File.chmod!(copy, 0o700)
         copy

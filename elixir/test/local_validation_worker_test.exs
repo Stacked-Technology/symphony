@@ -18,7 +18,7 @@ defmodule SymphonyElixir.LocalValidationWorkerTest do
     on_exit(fn -> File.rm_rf!(commands_dir) end)
 
     bins =
-      Map.new(["printf", "false", "printenv", "sleep"], fn name ->
+      Map.new(["printf", "false", "printenv", "sleep", "awk"], fn name ->
         path = Path.join(commands_dir, name)
         source = System.find_executable(name)
 
@@ -72,6 +72,37 @@ defmodule SymphonyElixir.LocalValidationWorkerTest do
     assert {:failed, %{exit_code: 1}} = LocalValidationWorker.run(plan, @candidate, "failed")
     assert_received :presence_checked
     assert_received :presence_checked
+  end
+
+  test "only an exact terminal failure registers bounded private output and returns a generated reference", %{plan: plan, bins: bins} do
+    parent = self()
+
+    plan =
+      Map.merge(plan, %{
+        capture_log: fn key, evidence, bytes ->
+          send(parent, {:private_capture, key, evidence, bytes})
+          :ok
+        end,
+        commands: %{"failure" => {bins["awk"], [~s(BEGIN { print "fixture output"; exit 1 })]}}
+      })
+
+    assert {:failed, %{log_ref: key, candidate: @candidate, command_id: "failure"} = result} =
+             LocalValidationWorker.run(plan, @candidate, "failure")
+
+    assert_received {:private_capture, ^key, evidence, "fixture output\n"}
+    assert Map.delete(result, :log_ref) == evidence
+    refute Map.has_key?(result, :output)
+
+    assert {:hold, :output_limit} = LocalValidationWorker.run(%{plan | log_bytes: 1}, @candidate, "failure")
+    refute_received {:private_capture, _, _, _}
+
+    unavailable = %{plan | capture_log: fn _, _, _ -> throw(:unavailable) end}
+    assert {:failed, failed} = LocalValidationWorker.run(unavailable, @candidate, "failure")
+    refute Map.has_key?(failed, :log_ref)
+
+    slow_registration = %{plan | capture_log: fn _, _, _ -> Process.sleep(5_000) end}
+    assert {:failed, slow} = LocalValidationWorker.run(slow_registration, @candidate, "failure")
+    refute Map.has_key?(slow, :log_ref)
   end
 
   test "isolates the child environment", %{plan: plan, bins: bins} do
