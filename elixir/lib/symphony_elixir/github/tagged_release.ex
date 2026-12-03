@@ -3,8 +3,9 @@ defmodule SymphonyElixir.GitHub.TaggedRelease do
   Publish a protected, annotated Git tag and GitHub Release through a trusted adapter.
 
   Use a separate release identity, a trusted manifest lookup, and a private
-  durable journal on the sole coordinator host. A manifest hash alone does not
-  authenticate authorization. Never accept the adapter, its scope, or the
+  durable journal on the sole coordinator host. A three-argument manifest lookup
+  receives the manifest ID, exact tag, and requesting process within the
+  trusted runtime. Never accept the adapter, its scope, or the
   manifest lookup from a coding worker. No deployment or artifact upload is
   performed: the release body records exact artifact digests.
 
@@ -42,9 +43,10 @@ defmodule SymphonyElixir.GitHub.TaggedRelease do
     disable redirect, caching, POST retries and automatic conflicting recovery.
 
     Observe the exact protected target HEAD, independently verify that it is
-    the approved merged source, and read the actual Git tree plus annotated tag
-    object and protected tag ref (not a lightweight tag), and all GitHub Releases matching the exact
-    tag, including drafts. Treat incomplete, ambiguous or unauthenticated
+    the approved merged source, and read the actual Git tree, annotated tag
+    object, protected tag ref, and all GitHub Releases matching the exact tag,
+    including drafts. Report those tag and release observations even when the
+    protected HEAD has advanced beyond the plan's source. Treat incomplete, ambiguous or unauthenticated
     responses as errors, not missing resources. The actor ID in the snapshot is
     the authenticated session actor, and each release reports its actual author.
 
@@ -84,11 +86,23 @@ defmodule SymphonyElixir.GitHub.TaggedRelease do
 
   @doc "Publish missing, never-claimed stages for the exact authorized release."
   @spec publish(GenServer.server(), request()) :: result()
-  def publish(server, request), do: GenServer.call(server, {:publish, request})
+  def publish(server, request), do: publish(server, request, 5_000)
+
+  @doc "Publish with an explicit call timeout. Provider operations must remain bounded."
+  @spec publish(GenServer.server(), request(), timeout()) :: result()
+  def publish(server, request, timeout), do: GenServer.call(server, {:publish, request}, timeout)
 
   @doc "Verify a previous publication without writing to GitHub or the journal."
   @spec reconcile(GenServer.server(), request()) :: result()
   def reconcile(server, request), do: GenServer.call(server, {:reconcile, request})
+
+  @doc "Read back a durably confirmed tag and release after the protected head may have advanced."
+  @spec reconcile_published(GenServer.server(), request()) :: result()
+  def reconcile_published(server, request), do: GenServer.call(server, {:reconcile_published, request}, :infinity)
+
+  @doc "Check whether the publisher journal has ever claimed a write under the exact tag."
+  @spec unclaimed?(GenServer.server(), ReleaseManifest.scope(), String.t()) :: boolean()
+  def unclaimed?(server, scope, tag), do: GenServer.call(server, {:unclaimed, scope, tag}, :infinity)
 
   @impl GenServer
   def init(opts) do
@@ -97,7 +111,7 @@ defmodule SymphonyElixir.GitHub.TaggedRelease do
     with %{repository: repo, target: target, actor_id: actor, manifest_lookup: lookup} <- settings,
          %{provider: {provider, _}, journal: path} <- settings,
          true <- repository?(repo) and BranchName.valid?(target) and is_integer(actor) and actor > 0,
-         true <- is_function(lookup, 1) and provider?(provider),
+         true <- (is_function(lookup, 1) or is_function(lookup, 3)) and provider?(provider),
          true <- is_binary(path) and String.valid?(path) and Path.type(path) == :absolute,
          {:ok, @journal} <- :dets.open_file(@journal, file: String.to_charlist(path), type: :set, repair: false) do
       {:ok, settings}
@@ -107,10 +121,18 @@ defmodule SymphonyElixir.GitHub.TaggedRelease do
   end
 
   @impl GenServer
-  def handle_call({operation, request}, _from, state) do
+  def handle_call({:unclaimed, scope, tag}, _from, state) do
+    unclaimed? =
+      Map.take(state, [:repository, :target]) == scope and tag?(tag) and
+        :dets.lookup(@journal, journal_key(%{repository: state.repository, tag: tag})) == []
+
+    {:reply, unclaimed?, state}
+  end
+
+  def handle_call({operation, request}, {caller, _}, state) do
     result =
       safely(fn ->
-        with {:ok, plan} <- plan(state, request) do
+        with {:ok, plan} <- plan(state, request, caller) do
           run(operation, state, plan)
         end
       end)
@@ -118,12 +140,12 @@ defmodule SymphonyElixir.GitHub.TaggedRelease do
     {:reply, result, state}
   end
 
-  defp plan(state, %{tag: tag, manifest_id: id, commit: commit, tree: tree} = request)
+  defp plan(state, %{tag: tag, manifest_id: id, commit: commit, tree: tree} = request, caller)
        when map_size(request) == 4 do
     %{repository: repo, target: target, actor_id: actor, manifest_lookup: lookup} = state
 
     with true <- tag?(tag) and hash?(id, 64) and hash?(commit, 40) and hash?(tree, 40),
-         {:ok, %{id: ^id} = raw} <- lookup.(id),
+         {:ok, %{id: ^id} = raw} <- lookup_manifest(lookup, id, tag, caller),
          {:ok, %{id: ^id, repository: ^repo, target: ^target, source: %{commit: ^commit, tree: ^tree}} = manifest} <-
            ReleaseManifest.build(raw) do
       annotation = "Symphony release manifest #{id}\n"
@@ -146,7 +168,10 @@ defmodule SymphonyElixir.GitHub.TaggedRelease do
     end
   end
 
-  defp plan(_, _), do: {:hold, :unverified_manifest}
+  defp plan(_, _, _), do: {:hold, :unverified_manifest}
+
+  defp lookup_manifest(lookup, id, tag, caller) when is_function(lookup, 3), do: lookup.(id, tag, caller)
+  defp lookup_manifest(lookup, id, _tag, _caller), do: lookup.(id)
 
   defp release_body(manifest) do
     %{id: id, source: %{commit: commit, tree: tree}, artifacts: artifacts} = manifest
@@ -161,14 +186,37 @@ defmodule SymphonyElixir.GitHub.TaggedRelease do
     end
   end
 
-  defp run(:publish, %{provider: {module, ctx} = provider}, plan) do
-    module.with_frozen_scope(ctx, plan, fn ->
-      with {:ok, observation} <- observe(provider, plan),
-           {:ok, journal} <- journal(plan) do
-        advance(provider, plan, observation, journal)
-      end
-    end)
+  defp run(:reconcile_published, %{provider: provider}, plan) do
+    with {:ok, {:confirmed, _, _} = stage} <- journal(plan),
+         {:ok, observation} <- observe(provider, plan, :published) do
+      confirmed(plan, observation, stage)
+    else
+      {:ok, _stage} -> {:hold, :not_published}
+      {:hold, _} = hold -> hold
+    end
   end
+
+  defp run(:publish, %{provider: {module, ctx} = provider}, plan) do
+    result =
+      module.with_frozen_scope(ctx, plan, fn ->
+        with {:ok, observation} <- observe(provider, plan),
+             {:ok, journal} <- journal(plan) do
+          advance(provider, plan, observation, journal)
+        end
+      end)
+
+    verify_publish_result(result, plan)
+  end
+
+  defp verify_publish_result({:ok, %{tag_oid: oid, release_id: id}}, plan) do
+    case journal(plan) do
+      {:ok, {:confirmed, ^oid, ^id}} -> {:ok, %{tag_oid: oid, release_id: id}}
+      _ -> {:hold, :publication_unavailable}
+    end
+  end
+
+  defp verify_publish_result({:hold, reason} = hold, _plan) when is_atom(reason), do: hold
+  defp verify_publish_result(_result, _plan), do: {:hold, :publication_unavailable}
 
   defp advance({module, ctx} = provider, plan, %{tag: :missing, releases: []}, :unclaimed) do
     record!(plan, :tag_claimed)
@@ -222,21 +270,32 @@ defmodule SymphonyElixir.GitHub.TaggedRelease do
   defp confirmed(_plan, %{releases: []}, _journal), do: {:hold, :reconcile_required}
   defp confirmed(_plan, _observation, _journal), do: {:hold, :conflicting_release}
 
-  defp observe({module, ctx}, %{repository: repo, target: target, actor_id: actor, commit: commit, tree: tree} = plan) do
+  defp observe({module, ctx}, %{repository: repo, target: target, actor_id: actor} = plan, mode \\ :current) do
     case module.observe(ctx, plan) do
       {:ok, %{repository: ^repo, target: ^target, actor_id: ^actor, protected: true, merged: true} = snapshot} ->
-        observed_snapshot(snapshot, commit, tree)
+        observed_snapshot(snapshot, plan, mode)
 
       _ ->
         {:hold, :unverified_source}
     end
   end
 
-  defp observed_snapshot(%{commit: commit, tree: tree, tag: tag, releases: releases}, commit, tree)
-       when (tag == :missing or is_map(tag)) and is_integer(length(releases)),
-       do: {:ok, %{tag: tag, releases: releases}}
+  defp observed_snapshot(%{commit: commit, tree: tree, tag: tag, releases: releases}, plan, mode)
+       when (tag == :missing or is_map(tag)) and is_integer(length(releases)) do
+    if observed_source?(mode, plan, commit, tree) do
+      {:ok, %{tag: tag, releases: releases}}
+    else
+      {:hold, :stale_or_incomplete_source}
+    end
+  end
 
-  defp observed_snapshot(_snapshot, _commit, _tree), do: {:hold, :stale_or_incomplete_source}
+  defp observed_snapshot(_snapshot, _plan, _mode), do: {:hold, :stale_or_incomplete_source}
+
+  defp observed_source?(:published, _plan, commit, tree), do: hash?(commit, 40) and hash?(tree, 40)
+
+  defp observed_source?(:current, %{commit: commit, tree: tree}, observed_commit, observed_tree) do
+    commit == observed_commit and tree == observed_tree
+  end
 
   defp verify_tag(%{tag: tag, commit: commit, annotation: annotation}, observed) do
     expected = %{
