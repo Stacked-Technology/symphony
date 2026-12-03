@@ -14,7 +14,15 @@ defmodule SymphonyElixir.OperatorDeliveryAdapters do
   the operator checkout, executable, or launcher.
   """
 
-  alias SymphonyElixir.{BatchCandidate, DeliveryCycle, TrustedAdapterCommand}
+  alias SymphonyElixir.{
+    BatchCandidate,
+    DeliveryCycle,
+    ManagedValidation,
+    TrustedAdapterCommand,
+    ValidationReuse,
+    ValidationScope
+  }
+
   alias SymphonyElixir.GitHub.{BranchName, OperatorBatchRead, OperatorPublication}
 
   @operations ~w(delivery_load delivery_validate delivery_failure delivery_claim delivery_reconcile delivery_finish)
@@ -26,13 +34,29 @@ defmodule SymphonyElixir.OperatorDeliveryAdapters do
   `:identity` (BatchCandidate identity), `:publication` (long-lived
   OperatorPublication PID), and the guarded local command plan. The optional
   `:prepare_timeout_ms` defaults to 15 seconds.
+
+  External launcher validation is the default. To opt in, supply
+  `:managed_validation` as `%{settings: managed, job: builder}` in private
+  operator settings, never in a workflow or worker payload. The trusted
+  builder takes the exact delivery scope and candidate and returns
+  `{:ok, job}`, with complete changed paths from the checked Git objects
+  (both rename paths), an exact validation input and a unique execution owner.
+  It may stage the exact candidate in the configured isolated checkout.
+  The runner, checkout and command must obey LocalValidationWorker's trust
+  requirements; do not run candidate-controlled scripts or expose operator
+  files/credentials. The configured suite must be the entire affected
+  deterministic validation plan. Uncertain or broader validation holds the
+  delivery; a confirmed failure is eligible only for trusted isolation. No
+  results fall back to the external launcher or invent task failures. The
+  approved command must exit 1 only for a confirmed test assertion failure;
+  other nonzero statuses are not used to blame changesets.
   """
   @spec build(term(), term()) :: result()
   def build(settings, plan), do: build(settings, plan, &TrustedAdapterCommand.run/3)
 
   @spec build(term(), term(), command()) :: result()
   def build(settings, %{operations: ops} = plan, command) when is_list(ops) and is_function(command, 3) do
-    if settings?(settings) and Enum.all?(@operations, &(&1 in ops)) do
+    if settings?(settings) and Enum.all?(required_operations(settings), &(&1 in ops)) do
       {:ok, adapters(settings, plan, command)}
     else
       {:error, :invalid_delivery_adapter_settings}
@@ -41,13 +65,33 @@ defmodule SymphonyElixir.OperatorDeliveryAdapters do
 
   def build(_, _, _), do: {:error, :invalid_delivery_adapter_settings}
 
+  @doc "Build the same managed validator for exact candidates prepared during failure isolation."
+  @spec isolation_validator(map()) ::
+          {:ok, (DeliveryCycle.scope(), DeliveryCycle.candidate(), :probe | :final -> term())} | {:error, :invalid_delivery_adapter_settings}
+  def isolation_validator(%{managed_validation: %{settings: managed, job: builder}} = settings) do
+    if validation_settings?(settings) do
+      {:ok,
+       fn
+         scope, candidate, purpose when purpose in [:probe, :final] ->
+           validate_managed(settings, managed, builder, scope, candidate, purpose)
+
+         _, _, _ ->
+           {:error, :unverified}
+       end}
+    else
+      {:error, :invalid_delivery_adapter_settings}
+    end
+  end
+
+  def isolation_validator(_), do: {:error, :invalid_delivery_adapter_settings}
+
   defp adapters(settings, plan, command) do
     run = fn scope, operation, payload -> run(settings, plan, command, scope, operation, payload) end
 
     %{
       load: fn scope, limit -> load(run, scope, limit) end,
       prepare: fn scope, base, changesets -> prepare(settings, scope, base, changesets) end,
-      validate: fn scope, candidate -> validate(run, scope, candidate) end,
+      validate: validation(settings, run),
       record_failures: fn scope, candidate, routes -> failures(run, scope, candidate, routes) end,
       claim: fn scope, intent -> claim(run, scope, intent) end,
       publish: fn scope, intent -> publish(settings, scope, intent) end,
@@ -126,6 +170,58 @@ defmodule SymphonyElixir.OperatorDeliveryAdapters do
         {:error, :unverified}
     end
   end
+
+  defp required_operations(%{managed_validation: %{}}), do: List.delete(@operations, "delivery_validate")
+  defp required_operations(_), do: @operations
+
+  defp validation(%{managed_validation: %{settings: managed, job: builder}} = settings, _run) do
+    fn scope, candidate ->
+      case validate_managed(settings, managed, builder, scope, candidate, :delivery) do
+        {:failed, evidence} -> {:isolate, evidence}
+        result -> result
+      end
+    end
+  end
+
+  defp validation(_settings, run), do: fn scope, candidate -> validate(run, scope, candidate) end
+
+  defp validate_managed(settings, managed, builder, scope, candidate, purpose) do
+    with true <- scope?(settings, scope),
+         {:ok, _} <- encode_candidate(candidate),
+         {:ok, job} <- builder.(scope, candidate),
+         {:ok, job} <- exact_validation_job(managed, scope, candidate, job, purpose) do
+      managed_verdict(ManagedValidation.run(managed, job), snapshot(scope, candidate))
+    else
+      _ -> {:error, :unverified}
+    end
+  catch
+    _, _ -> {:error, :unverified}
+  end
+
+  defp managed_verdict({:passed, %{outcome: :passed, key: key}}, exact),
+    do: {:ok, %{snapshot: exact, outcome: :passed, key: key}}
+
+  defp managed_verdict({:failed, %{candidate: %{head: head, tree: tree}, exit_code: 1}}, %{head: head, tree: tree} = exact),
+    do: {:failed, %{snapshot: exact, outcome: :failed, log_ref: nil}}
+
+  defp managed_verdict(_, _), do: {:error, :unverified}
+
+  defp exact_validation_job(managed, scope, %{head: head, tree: tree} = candidate, job, purpose) do
+    with %{candidate: %{head: ^head, tree: ^tree} = source, suite: suite, changed_paths: paths, owner: owner}
+         when is_binary(owner) and byte_size(owner) in 1..256 <- job,
+         true <- map_size(source) == 2,
+         %{validation_input: %{inputs: inputs} = input} when is_map(inputs) <- job,
+         {:selected, %{suites: [^suite], reuse_candidates: [^suite]}} <-
+           ValidationScope.select(paths, managed.components, managed.suites, managed.global_paths) do
+      digest = identity_digest({:managed_delivery_v1, scope, candidate, purpose})
+      owner = identity_digest({:managed_owner_v1, scope, candidate, purpose, owner})
+      {:ok, %{job | owner: owner, validation_input: %{input | inputs: Map.put(inputs, "symphony.exact-delivery", digest)}}}
+    else
+      _ -> {:error, :unverified}
+    end
+  end
+
+  defp identity_digest(value), do: value |> :erlang.term_to_binary([:deterministic]) |> ValidationReuse.digest()
 
   defp validate(run, scope, candidate) do
     with {:ok, json} <- encode_candidate(candidate),
@@ -371,10 +467,28 @@ defmodule SymphonyElixir.OperatorDeliveryAdapters do
   defp scope?(_, _), do: false
 
   defp settings?(%{repository: repo, target: target, candidate_namespace: ns, actor_id: actor} = settings) do
-    repo?(repo) and branches?(target, ns) and is_integer(actor) and actor > 0 and local_settings?(settings)
+    repo?(repo) and branches?(target, ns) and is_integer(actor) and actor > 0 and local_settings?(settings) and
+      validation_settings?(settings)
   end
 
   defp settings?(_), do: false
+
+  defp validation_settings?(%{checkout: operator, managed_validation: %{settings: managed, job: builder}}) do
+    with %{launch: %{checkout: checkout}, components: _, suites: _, global_paths: _} <- managed,
+         true <- is_function(builder, 2) and absolute?(checkout) do
+      separate_checkouts?(Path.expand(operator), Path.expand(checkout))
+    else
+      _ -> false
+    end
+  end
+
+  defp validation_settings?(settings), do: not Map.has_key?(settings, :managed_validation)
+
+  defp separate_checkouts?(operator, checkout) do
+    operator != checkout and
+      not String.starts_with?(checkout, String.trim_trailing(operator, "/") <> "/") and
+      not String.starts_with?(operator, String.trim_trailing(checkout, "/") <> "/")
+  end
 
   defp local_settings?(%{checkout: checkout, identity: identity, publication: pub, gh_path: gh} = settings) do
     timeout = Map.get(settings, :prepare_timeout_ms, 15_000)
