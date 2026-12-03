@@ -71,7 +71,7 @@ defmodule SymphonyElixir.GitHub.OperatorPublication do
   end
 
   defp prepare_and_open(state, snapshot, opts, read) do
-    with {:ok, %{ref: ref}} <- CandidateRef.prepare(state.git, snapshot, state.adapters),
+    with {:ok, %{ref: ref}} <- CandidateRef.prepare(state.git, Map.take(snapshot, [:base, :head, :tree]), state.adapters),
          {:ok, draft} <- open(state, snapshot, opts, read) do
       {:ok, %{candidate_ref: ref, pull_request: draft}}
     end
