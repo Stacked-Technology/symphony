@@ -109,6 +109,12 @@ defmodule SymphonyElixir.ManagedValidationTest do
   test "requires a deterministic in-scope suite and a validated candidate before claiming capacity", ctx do
     assert ManagedValidation.run(ctx.settings, %{ctx.job | suite: "live"}) == {:error, :suite_not_eligible}
 
+    ambiguous = Map.put(ctx.job, :suites, ["unit", "live"])
+    assert ManagedValidation.run(ctx.settings, ambiguous) == {:error, :suite_not_eligible}
+
+    incomplete = %{ctx.settings.launch | commands: %{}}
+    assert ManagedValidation.run(%{ctx.settings | launch: incomplete}, ctx.job) == {:error, :invalid_validation_input}
+
     assert ManagedValidation.run(ctx.settings, %{ctx.job | changed_paths: [".github/workflows/ci.yml"]}) ==
              {:error, :full_validation_required}
 
@@ -300,6 +306,36 @@ defmodule SymphonyElixir.ManagedValidationTest do
     refute_received {:archived, _}
   end
 
+  test "reconciles an exact completed ledger receipt after a read-only cache miss", ctx do
+    staging = private_sibling(ctx.dir, "receipt-race")
+    program = ~s|BEGIN { print "bundle" > (ENVIRON["SYMPHONY_VALIDATION_OUTPUT_DIR"] "/bundle") }|
+    launch = %{ctx.settings.launch | commands: %{"unit" => {ctx.bins["awk"], [program]}}}
+    settings = Map.put(%{ctx.settings | launch: launch}, :artifact_cache, %{staging_root: staging, outputs: ["bundle"]})
+
+    assert {:passed, receipt} = ManagedValidation.run(settings, ctx.job)
+    assert_received {:archived, %{input: exact, artifacts: observed}}
+    parent = self()
+
+    proxy =
+      ledger_double(%{
+        completed_receipt: fn {^exact, "after-miss", {:completed_receipt, ^observed}} ->
+          send(parent, :read_receipt)
+          :miss
+        end,
+        reserve: fn {^exact, "after-miss", {:reserve, ^observed}} ->
+          send(parent, :reserved_with_current_artifact)
+          ValidationLeases.reserve(settings.validation_leases, exact, "after-miss", observed)
+        end
+      })
+
+    assert {:passed, ^receipt} = ManagedValidation.run(%{settings | validation_leases: proxy}, %{ctx.job | owner: "after-miss"})
+    assert_received :read_receipt
+    assert_received :reserved_with_current_artifact
+    assert {:released, _} = capacity(ctx.capacity, "after-miss")
+    assert File.ls!(staging) == []
+    refute_received {:archived, _}
+  end
+
   test "a differently spelled output does not satisfy the declared artifact", ctx do
     staging = private_sibling(ctx.dir, "export")
     program = ~s|BEGIN { print "bytes" > (ENVIRON["SYMPHONY_VALIDATION_OUTPUT_DIR"] "/bundle") }|
@@ -406,9 +442,11 @@ defmodule SymphonyElixir.ManagedValidationTest do
     def init(replies), do: {:ok, replies}
 
     @impl true
-    def handle_call({_, _, action}, _from, replies) do
+    def handle_call({_, _, action} = request, _from, replies) do
       key = if is_tuple(action), do: elem(action, 0), else: action
-      {:reply, Map.get(replies, key, {:error, :unexpected}), replies}
+      configured = Map.get(replies, key, {:error, :unexpected})
+      reply = if is_function(configured, 1), do: configured.(request), else: configured
+      {:reply, reply, replies}
     end
   end
 

@@ -105,6 +105,32 @@ defmodule SymphonyElixir.LocalValidationWorkerTest do
     refute Map.has_key?(slow, :log_ref)
   end
 
+  test "a capture process killed after termination leaves the verified test failure intact", %{plan: plan, bins: bins} do
+    owner = self()
+
+    capture = fn key, evidence, _bytes ->
+      send(owner, {:capture_started, key, evidence})
+      Process.exit(self(), :kill)
+    end
+
+    launch = %{plan | commands: %{"failure" => {bins["false"], []}}}
+    launch = Map.put(launch, :capture_log, capture)
+
+    assert {:failed, %{exit_code: 1, candidate: @candidate} = evidence} =
+             LocalValidationWorker.run(launch, @candidate, "failure")
+
+    assert_received {:capture_started, _key, ^evidence}
+    refute Map.has_key?(evidence, :log_ref)
+  end
+
+  test "rejects malformed environment bindings before checking out or running the command", %{plan: plan} do
+    launch = %{plan | snapshot: fn _ -> flunk("invalid environment must not reach execution") end}
+
+    for bindings <- [:not_a_list, ["CCACHE_DIR=/tmp"], [{"CCACHE_DIR", "relative"}]] do
+      assert LocalValidationWorker.run(launch, @candidate, "ok", bindings) == {:error, :unverified_launch_plan}
+    end
+  end
+
   test "isolates the child environment", %{plan: plan, bins: bins} do
     plan = %{plan | commands: %{"probe" => {bins["printenv"], ["HOME"]}}}
     assert {:ok, evidence} = LocalValidationWorker.run(plan, @candidate, "probe")

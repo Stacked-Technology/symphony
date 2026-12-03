@@ -112,6 +112,42 @@ defmodule SymphonyElixir.BatchFailureRoutingTest do
     assert route == %{submission: @b, kind: :interaction, with_changesets: ["a", "c"], log_ref: nil}
   end
 
+  test "rejects unverified dependency metadata before resolving any diagnostic" do
+    submissions = [@a, @b]
+    result = BatchIsolation.run(["a", "b"], fn _ -> {:error, {:log_ref, "diagnostic"}} end, 7, %{})
+
+    lookup = fn key ->
+      send(self(), {:lookup, key})
+      nil
+    end
+
+    for dependencies <- [[:invalid], %{"b" => ["unselected"]}] do
+      assert BatchFailureRouting.route(submissions, result, lookup, dependencies) == {:error, :invalid_routing_input}
+    end
+
+    refute_received {:lookup, _}
+  end
+
+  test "a resolver error does not discard the confirmed result or disclose its payload" do
+    result =
+      BatchIsolation.run(
+        ["a", "b"],
+        fn ids ->
+          if "b" in ids, do: {:error, {:log_ref, "failed-check"}}, else: :ok
+        end,
+        7
+      )
+
+    resolver = fn key ->
+      send(self(), {:lookup, key})
+      throw({:registry_unavailable, "private details"})
+    end
+
+    assert {:ok, %{release: ["a"], routes: [route]}} = BatchFailureRouting.route([@a, @b], result, resolver)
+    assert route == %{submission: @b, kind: :fails_alone, with_changesets: [], log_ref: nil}
+    assert_received {:lookup, "failed-check"}
+  end
+
   test "rejects incomplete, fabricated, duplicate, or reordered identity evidence" do
     for {submissions, result, logs} <- [
           {[], :invalid, @logs},

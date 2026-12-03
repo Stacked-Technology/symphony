@@ -217,6 +217,7 @@ defmodule SymphonyElixir.OperatorDeliveryAdaptersTest do
     invalid = {:error, :invalid_delivery_adapter_settings}
     settings = Map.put(@settings, :publication, self())
     assert invalid == OperatorDeliveryAdapters.build(Map.put(settings, :integration_window, %{@window | budget: -1}), @plan)
+    assert invalid == OperatorDeliveryAdapters.build(Map.put(settings, :integration_window, :missing_policy), @plan)
     assert invalid == OperatorDeliveryAdapters.build(Map.put(settings, :speculative_validation, true), @plan)
 
     for make_reply <- [
@@ -368,6 +369,7 @@ defmodule SymphonyElixir.OperatorDeliveryAdaptersTest do
 
     for reply <- [
           put_in(without_window["scope"]["repository"], "other/project"),
+          Map.put(without_window, "actual_base", %{"head" => pending.base}),
           put_in(without_window["actual_base"]["tree"], @tree),
           without_window |> put_in(["actual_base", "tree"], @tree) |> put_in(["predecessor", "base", "tree"], @tree),
           put_in(without_window["predecessor"]["candidate"]["head"], @head),
@@ -384,6 +386,7 @@ defmodule SymphonyElixir.OperatorDeliveryAdaptersTest do
     assert {:speculative, %{base: base, available_slots: 1}} = callbacks.load_speculative.(@scope, 128, pending)
     assert base == pending.head
     assert @withdrawn == callbacks.load.(@scope, 128)
+    assert @withdrawn == callbacks.load_speculative.(@scope, 0, pending)
     assert @withdrawn == callbacks.load_speculative.(@scope, 128, %{pending | target: "other"})
     assert @withdrawn == callbacks.load_speculative.(@scope, 128, %{pending | head: pending.base})
     assert @withdrawn == callbacks.validate_speculative.(@scope, fixture.failed)

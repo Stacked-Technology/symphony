@@ -129,6 +129,14 @@ defmodule SymphonyElixir.BatchIsolationTest do
     assert_attempts([])
   end
 
+  test "requires a valid dependency request and a callable validator for a grouped run" do
+    validate = recording(fn _ -> :ok end)
+    assert BatchIsolation.run([:prerequisite], nil, 4, %{}) == {:error, :invalid_request}
+    assert BatchIsolation.run([], validate, 4, %{}) == {:error, :invalid_request}
+    assert BatchIsolation.run([:prerequisite], validate, 4, :unverified) == {:error, :invalid_request}
+    assert_attempts([])
+  end
+
   defp recording(validate) do
     fn changesets ->
       send(self(), {:validation, changesets})
