@@ -51,7 +51,15 @@ defmodule SymphonyElixir.ReleaseCoordinatorTest do
       start_supervised!(
         {Agent,
          fn ->
-           %{test: test, observation: {:ok, @snapshot}, current: @snapshot, validation: {:passed, @receipt}, proposals: %{}, protected: false, lose_reply: false}
+           %{
+             test: test,
+             observation: {:ok, @snapshot},
+             current: @snapshot,
+             validation: {:passed, @receipt},
+             proposals: %{},
+             protected: false,
+             lose_reply: false
+           }
          end}
       )
 
@@ -130,7 +138,8 @@ defmodule SymphonyElixir.ReleaseCoordinatorTest do
           {:passed, %{@receipt | key: "other"}},
           {:passed, %{@receipt | outcome: :failed}},
           {:passed, %{@receipt | attempt: ""}},
-          {:passed, %{@receipt | evidence: ""}}
+          {:passed, %{@receipt | evidence: ""}},
+          {:passed, Map.delete(@receipt, :evidence)}
         ] do
       Agent.update(provider, &%{&1 | validation: status})
       assert publish(coordinator) == {:error, :validation_unconfirmed}

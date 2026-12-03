@@ -31,7 +31,8 @@ defmodule SymphonyElixir.ReleaseCoordinator do
           validation: Admission.receipt()
         }
   @type provider_error :: :stale | :rejected | :unknown
-  @type result :: {:ok, String.t()} | {:error, provider_error() | :invalid_candidate | :scope_mismatch | :validation_unconfirmed | :candidate_mismatch}
+  @type validation_error :: :invalid_candidate | :scope_mismatch | :validation_unconfirmed | :candidate_mismatch
+  @type result :: {:ok, String.t()} | {:error, provider_error() | validation_error()}
 
   defmodule Publisher do
     @moduledoc """
@@ -76,7 +77,7 @@ defmodule SymphonyElixir.ReleaseCoordinator do
          true <- nonempty?(repository) and nonempty?(target),
          {:ok, read_validation} when is_function(read_validation, 1) <- Keyword.fetch(opts, :read_validation),
          {:ok, {publisher, context}} when is_atom(publisher) <- Keyword.fetch(opts, :publisher),
-         true <- Code.ensure_loaded?(publisher) and function_exported?(publisher, :current_snapshot, 2) and function_exported?(publisher, :publish, 2) do
+         true <- publisher_ready?(publisher) do
       {:ok, %{scope: {repository, target}, read_validation: read_validation, publisher: publisher, context: context}}
     else
       _ -> {:stop, :invalid_release_options}
@@ -102,14 +103,23 @@ defmodule SymphonyElixir.ReleaseCoordinator do
       idempotency_key = :crypto.hash(:sha256, :erlang.term_to_binary(intent)) |> Base.encode16(case: :lower)
       request = %{idempotency_key: idempotency_key, snapshot: snapshot, validation: receipt}
 
-      case trusted_call(fn -> state.publisher.publish(state.context, request) end) do
-        {:ok, reference} when is_binary(reference) and byte_size(reference) > 0 -> {:ok, reference}
-        result -> provider_error(result)
-      end
+      publish_request(state, request)
     end
   end
 
   defp request_publication(_key, _candidate, _tree, _state), do: {:error, :invalid_candidate}
+
+  defp publisher_ready?(publisher) do
+    Code.ensure_loaded?(publisher) and function_exported?(publisher, :current_snapshot, 2) and
+      function_exported?(publisher, :publish, 2)
+  end
+
+  defp publish_request(state, request) do
+    case trusted_call(fn -> state.publisher.publish(state.context, request) end) do
+      {:ok, reference} when is_binary(reference) and byte_size(reference) > 0 -> {:ok, reference}
+      result -> provider_error(result)
+    end
+  end
 
   defp check_scope(scope, scope), do: :ok
   defp check_scope(_expected, _actual), do: {:error, :scope_mismatch}
@@ -125,13 +135,19 @@ defmodule SymphonyElixir.ReleaseCoordinator do
 
   defp accepted_receipt(reader, key, candidate) do
     case trusted_call(fn -> reader.(key) end) do
-      {:passed, %{key: ^key, candidate: ^candidate, outcome: :passed, attempt: attempt, evidence: evidence} = receipt} ->
-        if nonempty?(attempt) and nonempty?(evidence), do: {:ok, receipt}, else: {:error, :validation_unconfirmed}
+      {:passed, %{key: ^key, candidate: ^candidate, outcome: :passed} = receipt} ->
+        with :ok <- check_receipt_fields(receipt), do: {:ok, receipt}
 
       _ ->
         {:error, :validation_unconfirmed}
     end
   end
+
+  defp check_receipt_fields(%{attempt: attempt, evidence: evidence}) do
+    if nonempty?(attempt) and nonempty?(evidence), do: :ok, else: {:error, :validation_unconfirmed}
+  end
+
+  defp check_receipt_fields(_), do: {:error, :validation_unconfirmed}
 
   defp confirm_snapshot(state, candidate, snapshot) do
     case trusted_call(fn -> state.publisher.current_snapshot(state.context, candidate) end) do
