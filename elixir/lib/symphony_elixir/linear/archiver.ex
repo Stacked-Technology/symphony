@@ -82,7 +82,7 @@ defmodule SymphonyElixir.Linear.Archiver do
     gql = fn query, vars -> request.(query, vars, %{tracker | api_key: token}) end
 
     with true <- is_binary(token) and token != "",
-         {:ok, ids} <- candidates(gql, project, cutoff, nil, MapSet.new(), MapSet.new()) do
+         {:ok, ids} <- candidates(gql, project, cutoff, nil, %{}, MapSet.new()) do
       archive_candidates(ids, gql, project, cutoff)
     else
       false -> {:error, :missing_token}
@@ -120,9 +120,9 @@ defmodule SymphonyElixir.Linear.Archiver do
 
   defp next_page(%{"hasNextPage" => true, "endCursor" => next}, gql, project, cutoff, seen, ids)
        when is_binary(next) and next != "" do
-    if MapSet.member?(seen, next),
+    if Map.has_key?(seen, next),
       do: {:error, :invalid_cursor},
-      else: candidates(gql, project, cutoff, next, MapSet.put(seen, next), ids)
+      else: candidates(gql, project, cutoff, next, Map.put(seen, next, true), ids)
   end
 
   defp next_page(_, _, _, _, _, _), do: {:error, :invalid_cursor}
