@@ -22,6 +22,35 @@ the updated base before publishing. Start with deterministic Git operations and
 a local test command. Do not require a cache, speculative scheduling, multiple
 hosts, a new service, or an automatic production deploy to prove the flow.
 
+## Optional local worker submission
+
+To connect a local worker to an operator-owned changeset intake, add the
+following to the consuming project's trusted workflow:
+
+```yaml
+hooks:
+  submit_changeset: /absolute/operator-owned/path/submit-changeset
+```
+
+Omit the hook for the existing task-to-PR behavior. Symphony captures the hook
+at attempt startup and invokes it after a normally completed local agent run
+and before cleanup. Its current directory is the issue workspace, and
+`SYMPHONY_ISSUE_ID` and `SYMPHONY_ISSUE_IDENTIFIER` hold the exact tracker
+identity. It runs through a non-login system shell with a clean environment
+and a fixed system PATH; use absolute paths for other operator-installed
+tools. SSH workers are not supported by this initial intake hook.
+
+A successful agent run is only a signal to inspect the workspace, not proof
+that the task or its validation is complete. The trusted executable must
+independently verify eligibility, the exact base and commit, and the required
+local checks before preserving the Git objects and their receipt in a durable
+operator-owned queue. It must be idempotent for the same submission, and return
+success both for a committed receipt and for an intentionally unsubmitted
+workspace. A failure or timeout fails the attempt while still running its
+ordinary cleanup. Never let a candidate-supplied executable select submission
+policy, access release credentials, or publish a PR directly. The hook does
+not itself batch, admit GitHub checks, merge, or update the tracker.
+
 ## Proposed control plane
 
 - **Admission:** Coordinate ordering before expensive validation, not in a

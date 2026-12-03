@@ -1,0 +1,108 @@
+defmodule SymphonyElixir.WorkerSubmissionTest do
+  use SymphonyElixir.TestSupport
+
+  alias SymphonyElixir.Config.Schema
+
+  @issue %Issue{id: "issue-exact", identifier: "T-41", state: "In Progress", title: "Fixture"}
+
+  setup do
+    root = Path.dirname(Workflow.workflow_file_path())
+    workspaces = Path.join(root, "workspaces")
+    fake = Path.join(root, "fake-codex")
+
+    File.write!(fake, """
+    #!/bin/sh
+    n=0
+    while IFS= read -r _; do
+      n=$((n+1))
+      case "$n" in
+        1) printf '%s\\n' '{"id":1,"result":{}}' ;;
+        3) printf '%s\\n' '{"id":2,"result":{"thread":{"id":"thread"}}}' ;;
+        4)
+          printf '%s\\n' '{"id":3,"result":{"turn":{"id":"turn"}}}'
+          printf '%s\\n' '{"method":"turn/completed"}'
+          ;;
+      esac
+    done
+    """)
+
+    File.chmod!(fake, 0o700)
+
+    opts = [
+      tracker_kind: "memory",
+      workspace_root: workspaces,
+      codex_command: fake <> " app-server",
+      max_turns: 1,
+      hook_after_run: "printf 'cleanup\\n' >> events"
+    ]
+
+    %{opts: opts, events: Path.join([workspaces, @issue.identifier, "events"])}
+  end
+
+  test "successful local attempt calls the configured intake with exact identity before cleanup", %{opts: opts, events: events} do
+    configure(opts,
+      hook_submit_changeset: ~S(printf '%s/%s\n' "$SYMPHONY_ISSUE_ID" "$SYMPHONY_ISSUE_IDENTIFIER" >> events)
+    )
+
+    assert :ok = run_issue()
+    assert File.read!(events) == "issue-exact/T-41\ncleanup\n"
+  end
+
+  test "submit hook cannot inherit coordinator secrets but ordinary cleanup still can", %{opts: opts, events: events} do
+    name = "COORDINATOR_TEST_SECRET"
+    previous = System.get_env(name)
+    on_exit(fn -> restore_env(name, previous) end)
+    System.put_env(name, "planted-coordinator-credential")
+
+    configure(opts,
+      hook_submit_changeset: ~S(test -z "${COORDINATOR_TEST_SECRET+x}" && printf 'isolated\n' >> events),
+      hook_after_run: ~S(test "$COORDINATOR_TEST_SECRET" = planted-coordinator-credential && printf 'cleanup\n' >> events)
+    )
+
+    assert :ok = run_issue()
+    assert File.read!(events) == "isolated\ncleanup\n"
+  end
+
+  test "ordinary workflow and failed attempt never run intake; cleanup still runs", %{opts: opts, events: events} do
+    configure(opts, [])
+    assert :ok = run_issue()
+    assert File.read!(events) == "cleanup\n"
+
+    configure(opts, hook_before_run: "exit 7", hook_submit_changeset: "printf submit >> events")
+    assert_raise RuntimeError, ~r/before_run/, fn -> run_issue() end
+    assert File.read!(events) == "cleanup\ncleanup\n"
+  end
+
+  test "cleanly finished Codex turn does not override a rejected intake", %{opts: opts, events: events} do
+    configure(opts, hook_submit_changeset: "exit 17")
+    assert_raise RuntimeError, ~r/submit_changeset/, fn -> run_issue() end
+    assert File.read!(events) == "cleanup\n"
+  end
+
+  test "missing tracker identity and SSH cannot invoke configured intake", %{opts: opts, events: events} do
+    configure(opts, hook_submit_changeset: "printf submit >> events")
+
+    assert_raise RuntimeError, ~r/missing_changeset_issue_identity/, fn ->
+      AgentRunner.run(%{@issue | id: nil})
+    end
+
+    assert File.read!(events) == "cleanup\n"
+    settings = Config.settings!()
+
+    assert {:error, {:invalid_workflow_config, _}} =
+             Config.validate_settings(%{settings | worker: %{settings.worker | ssh_hosts: ["worker.example"]}})
+  end
+
+  test "a blank submission hook is rejected in configuration" do
+    assert {:error, {:invalid_workflow_config, reason}} =
+             Schema.parse(%{"hooks" => %{"submit_changeset" => "    "}})
+
+    assert reason =~ "must not be blank"
+  end
+
+  defp configure(defaults, overrides),
+    do: write_workflow_file!(Workflow.workflow_file_path(), Keyword.merge(defaults, overrides))
+
+  defp run_issue,
+    do: AgentRunner.run(@issue, nil, issue_state_fetcher: fn [_] -> {:ok, [@issue]} end)
+end

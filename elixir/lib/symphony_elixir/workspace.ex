@@ -231,6 +231,40 @@ defmodule SymphonyElixir.Workspace do
     end
   end
 
+  @doc false
+  @spec run_submit_changeset_hook(Path.t(), map(), worker_host(), map()) ::
+          :ok | {:error, term()}
+  def run_submit_changeset_hook(_workspace, _issue, _worker_host, %{submit_changeset: nil}), do: :ok
+
+  def run_submit_changeset_hook(workspace, %{id: id, identifier: identifier} = issue, nil, hooks) do
+    if valid_hook_identity?(id) and valid_hook_identity?(identifier) do
+      with :ok <- validate_workspace_path(workspace, nil) do
+        args = [
+          "-i",
+          "PATH=/usr/bin:/bin",
+          "LANG=C",
+          "SYMPHONY_ISSUE_ID=" <> id,
+          "SYMPHONY_ISSUE_IDENTIFIER=" <> identifier,
+          "/bin/sh",
+          "-c",
+          hooks.submit_changeset
+        ]
+
+        run_local_hook({"/usr/bin/env", args}, workspace, issue_context(issue), "submit_changeset", hooks.timeout_ms)
+      end
+    else
+      {:error, :missing_changeset_issue_identity}
+    end
+  end
+
+  def run_submit_changeset_hook(_workspace, _issue, _worker_host, _hooks),
+    do: {:error, :unsupported_changeset_worker}
+
+  defp valid_hook_identity?(value),
+    do:
+      is_binary(value) and String.valid?(value) and String.trim(value) != "" and
+        not String.contains?(value, [<<0>>, "\n", "\r"])
+
   @spec run_after_run_hook(Path.t(), map() | String.t() | nil, worker_host()) :: :ok
   def run_after_run_hook(workspace, issue_or_identifier, worker_host \\ nil) when is_binary(workspace) do
     issue_context = issue_context(issue_or_identifier)
@@ -395,26 +429,7 @@ defmodule SymphonyElixir.Workspace do
   defp ignore_hook_failure({:error, _reason}), do: :ok
 
   defp run_hook(command, workspace, issue_context, hook_name, nil) do
-    timeout_ms = Config.settings!().hooks.timeout_ms
-
-    Logger.info("Running workspace hook hook=#{hook_name} #{issue_log_context(issue_context)} workspace=#{workspace} worker_host=local")
-
-    task =
-      Task.async(fn ->
-        System.cmd("sh", ["-lc", command], cd: workspace, stderr_to_stdout: true)
-      end)
-
-    case Task.yield(task, timeout_ms) do
-      {:ok, cmd_result} ->
-        handle_hook_command_result(cmd_result, workspace, issue_context, hook_name)
-
-      nil ->
-        Task.shutdown(task, :brutal_kill)
-
-        Logger.warning("Workspace hook timed out hook=#{hook_name} #{issue_log_context(issue_context)} workspace=#{workspace} worker_host=local timeout_ms=#{timeout_ms}")
-
-        {:error, {:workspace_hook_timeout, hook_name, timeout_ms}}
-    end
+    run_local_hook({"sh", ["-lc", command]}, workspace, issue_context, hook_name, Config.settings!().hooks.timeout_ms)
   end
 
   defp run_hook(command, workspace, issue_context, hook_name, worker_host) when is_binary(worker_host) do
@@ -431,6 +446,27 @@ defmodule SymphonyElixir.Workspace do
 
       {:error, reason} ->
         {:error, reason}
+    end
+  end
+
+  defp run_local_hook({executable, args}, workspace, issue_context, hook_name, timeout_ms) do
+    Logger.info("Running workspace hook hook=#{hook_name} #{issue_log_context(issue_context)} workspace=#{workspace} worker_host=local")
+
+    task =
+      Task.async(fn ->
+        System.cmd(executable, args, cd: workspace, stderr_to_stdout: true)
+      end)
+
+    case Task.yield(task, timeout_ms) do
+      {:ok, cmd_result} ->
+        handle_hook_command_result(cmd_result, workspace, issue_context, hook_name)
+
+      nil ->
+        Task.shutdown(task, :brutal_kill)
+
+        Logger.warning("Workspace hook timed out hook=#{hook_name} #{issue_log_context(issue_context)} workspace=#{workspace} worker_host=local timeout_ms=#{timeout_ms}")
+
+        {:error, {:workspace_hook_timeout, hook_name, timeout_ms}}
     end
   end
 

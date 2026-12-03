@@ -116,10 +116,15 @@ defmodule SymphonyElixir.Config do
   @doc false
   @spec validate_settings(Schema.t()) :: :ok | {:error, term()}
   def validate_settings(settings) do
-    if is_nil(settings.tracker.kind) do
-      {:error, :missing_tracker_kind}
-    else
-      Tracker.validate_config(settings.tracker)
+    cond do
+      not is_nil(settings.hooks.submit_changeset) and settings.worker.ssh_hosts != [] ->
+        {:error, {:invalid_workflow_config, "hooks.submit_changeset requires local workers"}}
+
+      is_nil(settings.tracker.kind) ->
+        {:error, :missing_tracker_kind}
+
+      true ->
+        Tracker.validate_config(settings.tracker)
     end
   end
 
