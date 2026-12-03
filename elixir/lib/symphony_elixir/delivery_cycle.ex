@@ -17,7 +17,7 @@ defmodule SymphonyElixir.DeliveryCycle do
   A published PR is not a merge, task completion, or deployment.
   """
 
-  alias SymphonyElixir.IntegrationPlanner
+  alias SymphonyElixir.{BatchFailureRouting, BatchIsolation, IntegrationPlanner}
 
   @type scope :: %{repository: String.t(), target: String.t()}
   @type settings :: %{mode: :traditional_pr | :batch_pr | :local_first, scope: scope(), batch_size: 1..32}
@@ -29,10 +29,18 @@ defmodule SymphonyElixir.DeliveryCycle do
         }
   @type intent :: %{id: String.t(), candidate: candidate(), validation_key: String.t()}
   @type verdict :: {:accepted, String.t()} | :stale | :rejected | :unknown
+  @type isolation :: %{
+          max_validations: 3..64,
+          evidence: (scope(), candidate() ->
+                       {:ok, [BatchFailureRouting.submission()], map()} | {:error, term()}),
+          validate: (scope(), candidate(), :probe | :final -> {:ok, map()} | {:failed, map()} | {:error, term()}),
+          record: (scope(), candidate(), [map()] -> :ok | {:error, term()})
+        }
   @type adapters :: %{
+          optional(:failure_isolation) => isolation(),
           load: (scope(), pos_integer() -> {:ready, map()} | {:pending, intent()} | {:error, term()}),
           prepare: (scope(), String.t(), [String.t()] -> {:ok, candidate()} | {:error, term()}),
-          validate: (scope(), candidate() -> {:ok, map()} | {:failed, [map()]} | {:error, term()}),
+          validate: (scope(), candidate() -> {:ok, map()} | {:failed, [map()]} | {:isolate, map()} | {:error, term()}),
           record_failures: (scope(), candidate(), [map()] -> :ok | {:error, term()}),
           claim: (scope(), intent() -> :claimed | {:existing, intent()} | {:error, term()}),
           publish: (scope(), intent() -> verdict()),
@@ -50,6 +58,16 @@ defmodule SymphonyElixir.DeliveryCycle do
   routes against the exact candidate and leave unimplicated work queued.
   It can use a durable outbox to notify the affected workers independently.
   `finish` may clear a claim only after a definitive scoped outcome.
+
+  Opt-in `:failure_isolation` accepts ordered submitter metadata and an opaque
+  trusted-log registry. Its validator must attest exact snapshots, distinguish
+  conclusive test failures from infrastructure errors, and treat the explicit
+  `:final` call as an independent fresh run, never as a probe cache hit. The normal validator explicitly
+  requests isolation with `{:isolate, failed_snapshot}`. Its authenticated
+  failure snapshot counts toward the cap, and the last slot is reserved for
+  a fresh receipt on the exact passing combination. The isolation `record`
+  adapter must durably record exact routes before publication and leave the
+  passing work queued if claiming or publishing fails.
   """
   @spec tick(settings(), adapters()) :: result()
   def tick(%{mode: :traditional_pr}, _adapters), do: :disabled
@@ -89,28 +107,40 @@ defmodule SymphonyElixir.DeliveryCycle do
   defp prepare(scope, base, selected, adapters) do
     commits = Enum.map(selected, & &1.commit)
 
+    case exact_candidate(scope, base, commits, adapters) do
+      {:ok, candidate} ->
+        handle_validation(adapters.validate.(scope, candidate), scope, candidate, selected, adapters)
+
+      :error ->
+        {:held, :candidate_unverified}
+    end
+  end
+
+  defp exact_candidate(scope, base, commits, adapters) do
     with {:ok, %{base: ^base, changesets: ^commits} = candidate} <- adapters.prepare.(scope, base, commits),
          true <- valid_candidate?(candidate) do
-      candidate = Map.take(candidate, [:base, :head, :tree, :changesets])
-      handle_validation(adapters.validate.(scope, candidate), scope, candidate, selected, adapters)
+      {:ok, Map.take(candidate, [:base, :head, :tree, :changesets])}
     else
-      _ -> {:held, :candidate_unverified}
+      _ -> :error
     end
   end
 
   defp handle_validation({:ok, receipt}, scope, candidate, _selected, adapters) do
-    exact = Map.merge(scope, Map.take(candidate, [:base, :head, :tree]))
+    case receipt_key(receipt, scope, candidate) do
+      {:ok, key} -> claim(scope, to_intent(scope, candidate, key), adapters)
+      :error -> {:held, :validation_unconfirmed}
+    end
+  end
 
-    case receipt do
-      %{snapshot: ^exact, outcome: :passed, key: key} ->
-        if reference?(key) do
-          claim(scope, to_intent(scope, candidate, key), adapters)
-        else
-          {:held, :validation_unconfirmed}
-        end
-
-      _ ->
-        {:held, :validation_unconfirmed}
+  defp handle_validation({:isolate, failure}, scope, candidate, selected, adapters) do
+    with %{failure_isolation: isolation} <- adapters,
+         {:error, reason} <- attempt_verdict({:failed, failure}, scope, candidate),
+         true <- independent?(selected),
+         {:ok, submissions, logs} <- isolation.evidence.(scope, candidate),
+         true <- exact_submissions?(submissions, selected) do
+      isolate(scope, candidate, selected, {submissions, logs}, reason, adapters)
+    else
+      _ -> {:held, :isolation_unverified}
     end
   end
 
@@ -127,6 +157,113 @@ defmodule SymphonyElixir.DeliveryCycle do
   end
 
   defp handle_validation(_, _, _, _, _), do: {:held, :validation_unconfirmed}
+
+  defp isolate(scope, candidate, selected, {submissions, logs}, reason, adapters) do
+    isolation = adapters.failure_isolation
+    ordered = Enum.map(selected, & &1.id)
+    commits = Map.new(selected, &{&1.id, &1.commit})
+
+    probes = :ets.new(:isolation_probes, [:private])
+
+    validator = fn
+      ^ordered ->
+        {:error, reason}
+
+      ids ->
+        attempt(scope, candidate.base, Enum.map(ids, &Map.fetch!(commits, &1)), adapters, probes)
+    end
+
+    result =
+      try do
+        BatchIsolation.run(ordered, validator, isolation.max_validations - 1)
+      after
+        :ets.delete(probes)
+      end
+
+    case BatchFailureRouting.route(submissions, result, logs) do
+      {:ok, %{release: [_ | _] = ids, routes: [_ | _] = routes}} ->
+        retained = Enum.map(ids, &Map.fetch!(commits, &1))
+        finish_isolation(scope, candidate, retained, routes, adapters)
+
+      {:ok, %{hold: %{kind: :no_passing_changesets}, routes: [_ | _] = routes}} ->
+        case isolation.record.(scope, candidate, routes) do
+          :ok -> :failures_recorded
+          _ -> {:held, :failure_routing_unconfirmed}
+        end
+
+      _ ->
+        {:held, :isolation_unverified}
+    end
+  end
+
+  defp attempt(scope, base, commits, adapters, probes) do
+    case exact_candidate(scope, base, commits, adapters) do
+      {:ok, candidate} -> probe(scope, candidate, adapters.failure_isolation.validate, probes)
+      :error -> {:unavailable, :candidate_unverified}
+    end
+  end
+
+  defp probe(scope, candidate, validate, probes) do
+    case :ets.lookup(probes, candidate) do
+      [{^candidate, verdict}] ->
+        verdict
+
+      [] ->
+        verdict = attempt_verdict(validate.(scope, candidate, :probe), scope, candidate)
+        :ets.insert(probes, {candidate, verdict})
+        verdict
+    end
+  end
+
+  defp finish_isolation(scope, original, retained, routes, adapters) do
+    isolation = adapters.failure_isolation
+
+    with {:ok, candidate} <- exact_candidate(scope, original.base, retained, adapters),
+         {:ok, receipt} <- isolation.validate.(scope, candidate, :final),
+         {:ok, key} <- receipt_key(receipt, scope, candidate),
+         :ok <- isolation.record.(scope, original, routes) do
+      claim(scope, to_intent(scope, candidate, key), adapters)
+    else
+      _ -> {:held, :isolated_publication_unverified}
+    end
+  end
+
+  defp attempt_verdict({:ok, receipt}, scope, candidate) do
+    case receipt_key(receipt, scope, candidate) do
+      {:ok, _} -> :ok
+      :error -> {:unavailable, :validation_unconfirmed}
+    end
+  end
+
+  defp attempt_verdict({:failed, %{snapshot: snapshot, outcome: :failed, log_ref: log_ref}}, scope, candidate) do
+    if snapshot == snapshot(scope, candidate) and (is_nil(log_ref) or reference?(log_ref)) do
+      {:error, {:log_ref, log_ref}}
+    else
+      {:unavailable, :validation_unconfirmed}
+    end
+  end
+
+  defp attempt_verdict(_, _, _), do: {:unavailable, :validation_unconfirmed}
+
+  defp receipt_key(%{snapshot: observed, outcome: :passed, key: key}, scope, candidate) do
+    if observed == snapshot(scope, candidate) and reference?(key), do: {:ok, key}, else: :error
+  end
+
+  defp receipt_key(_, _, _), do: :error
+
+  defp snapshot(scope, candidate), do: Map.merge(scope, Map.take(candidate, [:base, :head, :tree]))
+
+  defp independent?(selected) do
+    ids = MapSet.new(selected, & &1.id)
+    not Enum.any?(selected, fn change -> Enum.any?(change.dependencies, &MapSet.member?(ids, &1)) end)
+  end
+
+  defp exact_submissions?(submissions, selected) when is_list(submissions) do
+    Enum.map(selected, & &1.id) == for(%{changeset: id} <- submissions, do: id) and
+      length(submissions) == length(selected)
+  end
+
+  defp exact_submissions?(_, _), do: false
 
   defp matched_route?(%{id: id, commit: commit, kind: kind}, selected) when kind in [:fails_alone, :interaction],
     do: Map.fetch(selected, id) == {:ok, commit}
@@ -180,8 +317,16 @@ defmodule SymphonyElixir.DeliveryCycle do
 
   defp valid_adapters?(adapters) do
     [load: 2, prepare: 3, validate: 2, record_failures: 3, claim: 2, publish: 2, reconcile: 2, finish: 3]
-    |> Enum.all?(fn {key, arity} -> is_function(Map.get(adapters, key), arity) end)
+    |> Enum.all?(fn {key, arity} -> is_function(Map.get(adapters, key), arity) end) and
+      valid_isolation?(Map.get(adapters, :failure_isolation, :disabled))
   end
+
+  defp valid_isolation?(:disabled), do: true
+
+  defp valid_isolation?(%{max_validations: budget, evidence: evidence, validate: validate, record: record}),
+    do: budget in 3..64 and is_function(evidence, 2) and is_function(validate, 3) and is_function(record, 3)
+
+  defp valid_isolation?(_), do: false
 
   defp oid?(value), do: is_binary(value) and Regex.match?(~r/\A(?:[0-9a-f]{40}|[0-9a-f]{64})\z/, value)
 
