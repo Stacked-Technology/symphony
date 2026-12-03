@@ -490,6 +490,20 @@ fields locally if they want stricter startup checks.
   - Default: `300000` (5 minutes)
   - If `<= 0`, stall detection is disabled.
 
+#### 5.3.7 `delivery` (optional Elixir fork extension)
+
+- `mode` (string)
+  - Default: `traditional_pr`.
+  - `batch_pr` enables the trusted executor for a combined candidate from selected task commits.
+  - `local_first` enables the same executor for local changesets. It requires a nonblank
+    `hooks.submit_changeset` command and an empty `worker.ssh_hosts` list. The hook runs on normal
+    agent completion before `after_run`. Existing hook-only workflows retain their behavior.
+  - Invalid settings are rejected. A reload applies the new settings to future attempts and
+    callers or retains the last valid settings if validation fails.
+
+See the [Elixir fork delivery contract](docs/agent-native-delivery.md#configure-delivery-in-workflowmd)
+for examples and the explicit executor interface.
+
 ### 5.4 Prompt Template Contract
 
 The Markdown body of `WORKFLOW.md` is the per-issue prompt template.

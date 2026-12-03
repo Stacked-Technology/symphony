@@ -18,13 +18,13 @@ individual tasks through pull requests. This fork will explore coordinating the
 delivery of several completed changes together: deciding when to validate, testing
 an exact combined candidate, and publishing one trusted release PR.
 
-The first opt-in batch entry point has been tested in a
+The batch executor has been tested in a
 [synthetic release PR](https://github.com/Stacked-Technology/symphony-delivery-fixture/pull/1).
-It is not wired into the default worker lifecycle or production deployment.
-The opt-in release coordinator also has a GitHub publisher for an exact validated
-snapshot. It requires a trusted transport, scoped publishing identity, and a ref
-guard. See the [architecture and roadmap](docs/agent-native-delivery.md) for the
-trust boundaries and the publisher proof procedure.
+Delivery defaults to traditional PRs. Batch PR and local-first modes are opt-in;
+a trusted caller selects commits and invokes the batch executor. The GitHub
+publisher requires a trusted transport, a scoped identity, and a ref guard.
+See the [architecture and roadmap](docs/agent-native-delivery.md) for workflow
+examples and the publisher proof procedure.
 
 ## Running Symphony
 

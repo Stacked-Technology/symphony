@@ -26,6 +26,20 @@ defmodule SymphonyElixir.BatchDelivery do
   @type publisher :: (candidate() -> {:ok, term()} | {:error, term()})
 
   @doc """
+  Run a batch for an explicitly selected workflow delivery mode.
+
+  Pass `settings.delivery.mode` from the validated workflow. The caller supplies
+  the Git changesets and both trusted adapters for either opt-in mode.
+  """
+  @spec run(:traditional_pr | :batch_pr | :local_first, request(), validator(), publisher()) ::
+          {:ok, term()} | {:error, term()}
+  def run(:traditional_pr, _request, _validate, _publish), do: {:error, :batch_delivery_disabled}
+
+  def run(mode, request, validate, publish) when mode in [:batch_pr, :local_first] do
+    run(request, validate, publish)
+  end
+
+  @doc """
   Validate the exact combined candidate in a fresh detached checkout, and submit
   at most one proposal to the trusted publisher. Never merges the target ref.
   """
