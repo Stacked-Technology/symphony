@@ -42,10 +42,13 @@ defmodule SymphonyElixir.Application do
     with {:ok, existing} <- DeliveryBoot.child_specs(delivery_config),
          {:ok, delivery_children} <- OperatorDeliveryRuntime.child_specs(operator_config, existing) do
       :ok = SymphonyElixir.LogFile.configure()
+      archive_key = System.get_env("LINEAR_ARCHIVE_API_KEY")
+      System.delete_env("LINEAR_ARCHIVE_API_KEY")
 
       children = [
         {Phoenix.PubSub, name: SymphonyElixir.PubSub},
         SymphonyElixir.WorkflowStore,
+        {SymphonyElixir.Linear.Archiver, api_key: archive_key},
         SymphonyElixir.AgentRuntimeSupervisor,
         SymphonyElixir.HttpServer,
         SymphonyElixir.StatusDashboard

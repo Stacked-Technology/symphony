@@ -455,3 +455,20 @@ you.
 ## License
 
 This project is licensed under the [Apache License 2.0](../LICENSE).
+
+### Optional Linear issue archiving
+
+Set `tracker.archive_after_minutes` to a positive integer in `WORKFLOW.md` to
+archive eligible completed or canceled issues from the configured Linear project.
+Omit it (or set it to null) to leave archival off. A separate sweep runs every
+five minutes and measures time from Linear's current terminal transition,
+not from the last comment or update. Reopened issues start a fresh clock.
+Only issues without sub-issues are eligible: Linear archives descendants
+with their parent. Symphony never deletes issues or changes their status here.
+
+Archiving needs Linear write access. Set the optional coordinator-only
+`LINEAR_ARCHIVE_API_KEY` before starting Symphony to keep the polling
+credential read-only. Symphony captures and removes this separate variable
+before starting workers. Without it, the configured tracker key is used,
+so it must already have write access. Archive writes use Linear's official
+GraphQL endpoint and do not run against custom endpoints.
