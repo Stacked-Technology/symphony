@@ -56,6 +56,50 @@ adapters, and any durable intake. The Markdown body still supplies the agent
 prompt. Symphony rejects invalid configurations at startup and retains its last
 valid workflow when a reload fails.
 
+## Run the opt-in operator coordinator
+
+The delivery coordinator runs in the Symphony process. The consuming
+operator configures one coordinator for a repository and target branch;
+ordinary workers continue using the existing workflow. Leaving the operator
+configuration unset preserves the upstream lifecycle and does not publish
+or merge anything.
+
+Keep the operator checkout, candidate namespace, journals, launcher, and
+credentials outside worker-controlled workspaces. Worker hooks submit only
+changesets. The trusted launcher owns durable intake, validation and review
+evidence, admission policy, and the completed-work record. It cannot treat a
+worker's exit status, remembered CI result, or unchecked boolean as merge
+authority. The operator's GitHub CLI uses its normal repository permissions
+and honors GitHub's required checks and review rules. Use a strictly protected
+target and an immutable namespace for candidate refs; this mode does not
+install or bypass branch rules.
+
+The coordinator prepares the exact Git candidate before validation, then
+commits one durable publication intent. It creates a draft only after local
+validation. The next coordinator ticks observe that draft, move it to ready,
+request admission, and wait for exact check and review evidence before
+merging. Expensive PR workflows must be gated by admission outside the
+runner, including on draft-opened and ready-for-review events. An uncertain
+write is reconciled by observation, never repeated just because a command
+timed out. Completion requires the actual merged commit to match the
+validated source, not simply a successful merge response. Until the outcome
+is known, the pending batch blocks publication of another batch.
+
+| Launcher operation | Required behavior |
+| --- | --- |
+| `delivery_load` | Return a bounded scoped snapshot or the durable pending intent. |
+| `delivery_validate` / `delivery_failure` | Return exact attached validation evidence or record routing for the rejected changesets. |
+| `delivery_claim` / `delivery_finish` | Atomically claim one intent; record its exact draft without marking the changesets delivered. |
+| `delivery_reconcile` | Read only; return the existing exact PR, not permission to create another one. |
+| `progress_next` / `progress_finish` | Return the exact pending PR, then retire its workload only after confirmed merge. |
+| `progress_policy` / `progress_claim` | Check trusted policy and record single-use readiness or admission attempts. |
+| `progress_request_admission` / `progress_admission` / `progress_review` | Request scoped admission and return independently verified exact admission and review evidence. |
+
+A consuming repository can choose any supported, literal target branch.
+Automatic integration grants no authority to publish or deploy other
+branches. Leave production release and rollback behind the consuming
+repository's established controls.
+
 ## Verify publication before deployment
 
 ### Prove the GitHub publisher
