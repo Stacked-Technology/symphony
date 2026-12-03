@@ -5,9 +5,10 @@ defmodule SymphonyElixir.ValidationReceiptStore do
   Only the trusted coordinator may open the store and call its functions.
   Provision a private local directory with mode 0700; workers must not have
   write access to its files or any ancestor (including via a shared UID).
-  Artifacts remain outside this store. Pass digests measured by a trusted
-  caller from exact artifact bytes. The configured verifier authenticates every
-  read and write; a cache hit cannot establish trust by itself.
+  The configured verifier authenticates every receipt read and write. To use
+  the optional artifact cache, install exact bytes from an isolated producer
+  and put its signed receipt once they are available by content digest.
+  Artifact content alone establishes no producer identity.
 
   The proof is an opaque binary for the verifier, encoded as base64 on disk.
   One synchronized file is installed with an atomic no-overwrite hard link.
@@ -17,7 +18,9 @@ defmodule SymphonyElixir.ValidationReceiptStore do
 
   alias SymphonyElixir.ValidationReuse
 
-  @opaque t :: %__MODULE__{root: String.t(), verifier: ValidationReuse.verifier()}
+  @max_artifact_bytes 64 * 1024 * 1024
+
+  @type t :: %__MODULE__{root: String.t(), verifier: ValidationReuse.verifier()}
 
   @enforce_keys [:root, :verifier]
   defstruct [:root, :verifier]
@@ -62,6 +65,94 @@ defmodule SymphonyElixir.ValidationReceiptStore do
     end
   end
 
+  @doc "Install one exact build output by digest. The staging directory must have no concurrent writers."
+  @spec put_artifact(t(), Path.t()) :: {:ok, ValidationReuse.digest()} | {:error, atom()}
+  def put_artifact(%__MODULE__{} = store, source) do
+    with {:ok, bytes} <- artifact_bytes(source, 1),
+         digest = ValidationReuse.digest(bytes),
+         {:ok, path} <- artifact_path(store, digest) do
+      install_artifact(store, path, digest, bytes)
+    end
+  end
+
+  defp install_artifact(store, path, digest, bytes) do
+    case install(path, bytes) do
+      :ok -> {:ok, digest}
+      {:error, :eexist} -> with {:ok, _} <- read_artifact(store, digest), do: {:ok, digest}
+      _ -> {:error, :artifact_unavailable}
+    end
+  end
+
+  @doc "Return exact bytes for an already authorized digest, after measuring them again."
+  @spec read_artifact(t(), ValidationReuse.digest()) :: {:ok, binary()} | {:error, atom()}
+  def read_artifact(%__MODULE__{} = store, digest) do
+    with {:ok, path} <- artifact_path(store, digest),
+         {:ok, bytes} <- artifact_bytes(path, :any),
+         ^digest <- ValidationReuse.digest(bytes) do
+      {:ok, bytes}
+    else
+      _ -> {:error, :artifact_unavailable}
+    end
+  end
+
+  @doc "Reverify the exact producer receipt and every declared artifact's actual bytes."
+  @spec fetch_artifacts(t(), term(), [String.t()]) :: {:ok, ValidationReuse.receipt()} | :miss | {:error, term()}
+  def fetch_artifacts(%__MODULE__{} = store, input, [_ | _] = names) do
+    with {:ok, path} <- path(store, input),
+         {:ok, %{artifacts: artifacts} = receipt} when is_map(artifacts) <- read(path),
+         true <- Enum.sort(names) == Enum.sort(Map.keys(artifacts)),
+         true <- ValidationReuse.reusable?(input, receipt, artifacts, store.verifier),
+         true <- Enum.all?(artifacts, fn {_name, digest} -> match?({:ok, _}, read_artifact(store, digest)) end) do
+      {:ok, receipt}
+    else
+      :miss -> :miss
+      _ -> {:error, :artifact_receipt_unverified}
+    end
+  end
+
+  defp artifact_path(store, digest) do
+    if is_binary(digest) and Regex.match?(~r/\A[0-9a-f]{64}\z/, digest) and private_directory?(store.root) do
+      {:ok, Path.join(store.root, digest <> ".blob")}
+    else
+      {:error, :invalid_artifact}
+    end
+  end
+
+  defp artifact_bytes(path, links) do
+    with {:ok, %File.Stat{type: :regular, links: count, size: size} = expected} <- File.lstat(path, time: :posix),
+         true <- size <= @max_artifact_bytes and (links == :any or links == count),
+         {:ok, {:ok, bytes}} <- File.open(path, [:read, :binary, :raw], &read_artifact_bytes(&1, expected, links)) do
+      {:ok, bytes}
+    else
+      _ -> {:error, :invalid_artifact}
+    end
+  end
+
+  defp read_artifact_bytes(io, expected, links) do
+    stable = [:type, :size, :inode, :major_device, :minor_device, :mtime]
+    # Installing a blob can remove its temporary hard link while readers verify it.
+    fields = if links == :any, do: stable, else: [:links, :ctime | stable]
+    identity = Map.take(expected, fields)
+
+    with {:ok, stat} <- :file.read_file_info(io, time: :posix),
+         ^identity <- Map.take(File.Stat.from_record(stat), fields),
+         {:ok, bytes} <- read_exact(io, expected.size),
+         {:ok, final} <- :file.read_file_info(io, time: :posix),
+         ^identity <- Map.take(File.Stat.from_record(final), fields) do
+      {:ok, bytes}
+    else
+      _ -> :error
+    end
+  end
+
+  defp read_exact(io, size) do
+    case :file.pread(io, 0, size + 1) do
+      {:ok, bytes} when byte_size(bytes) == size -> {:ok, bytes}
+      :eof when size == 0 -> {:ok, <<>>}
+      _ -> :error
+    end
+  end
+
   defp path(store, input) do
     case ValidationReuse.key(input) do
       {:ok, key} ->
@@ -76,12 +167,16 @@ defmodule SymphonyElixir.ValidationReceiptStore do
     end
   end
 
-  defp private_directory?(root) do
+  @doc false
+  @spec private_directory?(term()) :: boolean()
+  def private_directory?(root) when is_binary(root) do
     case File.lstat(root) do
       {:ok, %File.Stat{type: :directory, mode: mode}} -> Bitwise.band(mode, 0o777) == 0o700
       _ -> false
     end
   end
+
+  def private_directory?(_), do: false
 
   defp read(path) do
     with {:ok, %File.Stat{type: :regular}} <- File.lstat(path),

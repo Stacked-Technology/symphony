@@ -108,6 +108,148 @@ defmodule SymphonyElixir.ValidationReceiptStoreTest do
     assert {:ok, store} = ValidationReceiptStore.open(root, ctx.verify)
     assert {:error, {:write, :enametoolong}} = ValidationReceiptStore.put(store, ctx.input, ctx.observed, ctx.receipt)
     assert :miss = ValidationReceiptStore.fetch(store, ctx.input, ctx.observed)
+
+    source = Path.join(ctx.tmp_dir, "artifact")
+    File.write!(source, "build bytes")
+    assert {:error, :artifact_unavailable} = ValidationReceiptStore.put_artifact(store, source)
+    assert {:error, :artifact_unavailable} = ValidationReceiptStore.read_artifact(store, ctx.observed["bundle"])
+  end
+
+  test "authenticates the receipt and measures the exact immutable build artifact before reuse", ctx do
+    source = Path.join(ctx.tmp_dir, "bundle")
+    File.write!(source, "build bytes")
+    digest = ctx.observed["bundle"]
+    blob = Path.join(ctx.root, digest <> ".blob")
+
+    assert {:ok, ^digest} = ValidationReceiptStore.put_artifact(ctx.store, source)
+    assert {:ok, ^digest} = ValidationReceiptStore.put_artifact(ctx.store, source)
+    assert {:ok, "build bytes"} = ValidationReceiptStore.read_artifact(ctx.store, digest)
+    assert :miss = ValidationReceiptStore.fetch_artifacts(ctx.store, ctx.input, ["bundle"])
+    assert {:ok, :stored} = ValidationReceiptStore.put(ctx.store, ctx.input, ctx.observed, ctx.receipt)
+
+    assert {:ok, receipt} = ValidationReceiptStore.fetch_artifacts(ctx.store, ctx.input, ["bundle"])
+    assert receipt == ctx.receipt
+    assert {:error, :artifact_receipt_unverified} = ValidationReceiptStore.fetch_artifacts(ctx.store, ctx.input, ["other"])
+
+    assert {:ok, revoked} = ValidationReceiptStore.open(ctx.root, fn _ -> {:error, :revoked} end)
+    assert {:error, :artifact_receipt_unverified} = ValidationReceiptStore.fetch_artifacts(revoked, ctx.input, ["bundle"])
+
+    File.write!(blob, "corruption!")
+    assert {:error, :artifact_unavailable} = ValidationReceiptStore.read_artifact(ctx.store, digest)
+    assert {:error, :artifact_unavailable} = ValidationReceiptStore.put_artifact(ctx.store, source)
+    assert {:error, :artifact_receipt_unverified} = ValidationReceiptStore.fetch_artifacts(ctx.store, ctx.input, ["bundle"])
+    assert File.read!(blob) == "corruption!"
+
+    File.rm!(blob)
+    assert {:error, :artifact_receipt_unverified} = ValidationReceiptStore.fetch_artifacts(ctx.store, ctx.input, ["bundle"])
+  end
+
+  test "concurrent producers reconcile identical build bytes by digest", ctx do
+    source = Path.join(ctx.tmp_dir, "common-output")
+    File.write!(source, "same bytes")
+    digest = ValidationReuse.digest("same bytes")
+
+    results =
+      1..16
+      |> Task.async_stream(fn _ -> ValidationReceiptStore.put_artifact(ctx.store, source) end, max_concurrency: 16)
+      |> Enum.frequencies()
+
+    assert results == %{{:ok, {:ok, digest}} => 16}
+    assert [digest <> ".blob"] == File.ls!(ctx.root)
+  end
+
+  test "an artifact source must be a regular, unaliased file", ctx do
+    source = Path.join(ctx.tmp_dir, "source")
+    hardlink = Path.join(ctx.tmp_dir, "hardlink")
+    symlink = Path.join(ctx.tmp_dir, "symlink")
+    File.write!(source, <<>>)
+    File.ln!(source, hardlink)
+    File.ln_s!(source, symlink)
+
+    for path <- [ctx.tmp_dir, hardlink, symlink], do: assert({:error, :invalid_artifact} = ValidationReceiptStore.put_artifact(ctx.store, path))
+    assert [] = File.ls!(ctx.root)
+    File.rm!(hardlink)
+    assert {:ok, digest} = ValidationReceiptStore.put_artifact(ctx.store, source)
+    assert {:ok, <<>>} = ValidationReceiptStore.read_artifact(ctx.store, digest)
+  end
+
+  test "rejects artifact bytes that disagree with the measured file size", ctx do
+    proc_status = "/proc/self/status"
+
+    case File.lstat(proc_status) do
+      {:ok, %File.Stat{type: :regular, size: 0}} ->
+        # Procfs reports zero size even though its kernel-generated status has bytes.
+        assert {:error, :invalid_artifact} = ValidationReceiptStore.put_artifact(ctx.store, proc_status)
+
+      _ ->
+        check_concurrent_truncation(ctx)
+    end
+
+    assert File.ls!(ctx.root) == []
+  end
+
+  defp check_concurrent_truncation(ctx) do
+    session = :trace.session_create(:changing_artifact, self(), [])
+    previous_priority = Process.flag(:priority, :high)
+    returns = [{:_, [], [{:return_trace}]}]
+
+    try do
+      assert :trace.function(session, {:file, :read_file_info, 2}, returns, [:local]) == 1
+      assert :trace.function(session, {:file, :pread, 3}, returns, [:local]) == 1
+
+      # Stop once the read encounters the shortened file. Finishing the read before
+      # the truncation or catching the change at the final fstat is also valid.
+      Enum.find(1..128, fn _ -> truncate_open_artifact(ctx, session) end)
+    after
+      :trace.session_destroy(session)
+      Process.flag(:priority, previous_priority)
+    end
+  end
+
+  defp truncate_open_artifact(ctx, session) do
+    source = Path.join(ctx.tmp_dir, "changing-bundle")
+    size = 4 * 1024 * 1024
+    {:ok, writer} = :file.open(source, [:raw, :binary, :read, :write])
+
+    try do
+      {:ok, ^size} = :file.position(writer, size)
+      :ok = :file.truncate(writer)
+      {:ok, 0} = :file.position(writer, 0)
+
+      reader =
+        Task.async(fn ->
+          Process.flag(:priority, :low)
+
+          receive do
+            :read -> ValidationReceiptStore.put_artifact(ctx.store, source)
+          end
+        end)
+
+      pid = reader.pid
+      1 = :trace.process(session, pid, true, [:call])
+      send(pid, :read)
+      assert_receive {:trace, ^pid, :return_from, {:file, :read_file_info, 2}, {:ok, measured}}, 2_000
+      assert elem(measured, 1) == size
+      assert :file.truncate(writer) == :ok
+
+      assert_receive {:trace, ^pid, :return_from, {:file, :pread, 3}, read}, 2_000
+      result = Task.await(reader)
+
+      if match?({:ok, bytes} when byte_size(bytes) == size, read) do
+        case result do
+          {:ok, digest} -> File.rm!(Path.join(ctx.root, digest <> ".blob"))
+          {:error, :invalid_artifact} -> :ok
+        end
+
+        false
+      else
+        assert result == {:error, :invalid_artifact}
+        true
+      end
+    after
+      :file.close(writer)
+      File.rm!(source)
+    end
   end
 
   defp reach_length(root, length) do

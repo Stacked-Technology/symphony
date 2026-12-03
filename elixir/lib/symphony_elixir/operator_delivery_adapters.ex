@@ -19,15 +19,16 @@ defmodule SymphonyElixir.OperatorDeliveryAdapters do
     ChangesetInventory,
     ChangesetStore,
     DeliveryCycle,
+    IntegrationWindow,
     ManagedValidation,
     TrustedAdapterCommand,
-    ValidationReuse,
-    ValidationScope
+    ValidationReuse
   }
 
   alias SymphonyElixir.GitHub.{BranchName, OperatorBatchRead, OperatorPublication}
 
   @operations ~w(delivery_load delivery_validate delivery_failure delivery_claim delivery_reconcile delivery_finish)
+  @projection_operation "delivery_load_speculative"
   @type command :: (map(), String.t(), map() -> TrustedAdapterCommand.result())
   @type result :: {:ok, DeliveryCycle.adapters()} | {:error, :invalid_delivery_adapter_settings}
 
@@ -46,8 +47,8 @@ defmodule SymphonyElixir.OperatorDeliveryAdapters do
   It may stage the exact candidate in the configured isolated checkout.
   The runner, checkout and command must obey LocalValidationWorker's trust
   requirements; do not run candidate-controlled scripts or expose operator
-  files/credentials. The configured suite must be the entire affected
-  deterministic validation plan. Uncertain or broader validation holds the
+  files/credentials. Return `suite` for a single check or `suites` for the
+  complete affected deterministic plan. Uncertain or broader validation holds the
   delivery; a confirmed failure is eligible only for trusted isolation. No
   results fall back to the external launcher or invent task failures. The
   approved command must exit 1 only for a confirmed test assertion failure;
@@ -61,7 +62,19 @@ defmodule SymphonyElixir.OperatorDeliveryAdapters do
   It must supply only durable admission decisions. A verified local success
   hook may additionally report an imported `completed_commit` on a worker
   row so the intake and next candidate pickup require no manual commit list.
-  Pending intents use the unchanged read-only reconciliation path.
+  Pending intents use the read-only reconciliation path.
+
+  With a private `:integration_window` policy, the launcher receives the
+  coordinator's monotonic `now_ms`. Ready replies supply `available_slots`,
+  and each eligible (or admitted) row includes `queued_at_ms`, `urgent` and
+  `components`. Use the supplied clock minus trusted queue age.
+
+  `:speculative_validation` requires managed validation and the separate
+  read-only `delivery_load_speculative` operation. The progress owner calls
+  the adapter's `:load_speculative` with its independently verified pending
+  predecessor. Results are bound to that predecessor, the observed actual
+  target and the projected Git snapshot. The validation callback uses a
+  separate evidence purpose and its keys are reserved for observation.
   """
   @spec build(term(), term()) :: result()
   def build(settings, plan), do: build(settings, plan, &TrustedAdapterCommand.run/3)
@@ -101,7 +114,7 @@ defmodule SymphonyElixir.OperatorDeliveryAdapters do
     run = fn scope, operation, payload -> run(settings, plan, command, scope, operation, payload) end
 
     %{
-      load: fn scope, limit -> load(run, scope, limit, Map.get(settings, :changeset_inventory)) end,
+      load: fn scope, limit -> load(run, settings, scope, limit) end,
       prepare: fn scope, base, changesets -> prepare(settings, scope, base, changesets) end,
       validate: validation(settings, run),
       record_failures: fn scope, candidate, routes -> failures(run, scope, candidate, routes) end,
@@ -110,12 +123,21 @@ defmodule SymphonyElixir.OperatorDeliveryAdapters do
       reconcile: fn scope, intent -> reconcile(settings, run, scope, intent) end,
       finish: fn scope, intent, verdict -> finish(run, scope, intent, verdict) end
     }
+    |> bind_window(settings)
+    |> bind_speculation(settings, run)
   end
 
-  defp load(run, scope, limit, store) when is_integer(limit) and limit in 1..128 do
-    case run.(scope, "delivery_load", %{"limit" => limit}) do
+  defp bind_window(adapters, %{integration_window: policy}) when is_map(policy),
+    do: Map.put(adapters, :integration_window, policy)
+
+  defp bind_window(adapters, _), do: adapters
+
+  defp load(run, settings, scope, limit) when is_integer(limit) and limit in 1..128 do
+    {request, clock} = queue_request(settings, limit)
+
+    case run.(scope, "delivery_load", request) do
       {:ok, %{"status" => "ready"} = result} ->
-        ready_inventory(result, scope, limit, store)
+        decode_ready(result, scope, limit, Map.get(settings, :changeset_inventory), clock)
 
       {:ok, %{"status" => "pending", "intent" => intent} = result} when map_size(result) == 3 ->
         with {:ok, decoded} <- decode_intent(intent), do: {:pending, decoded}
@@ -126,6 +148,54 @@ defmodule SymphonyElixir.OperatorDeliveryAdapters do
   end
 
   defp load(_, _, _, _), do: {:error, :unverified}
+
+  defp queue_request(%{integration_window: policy}, limit) when is_map(policy) do
+    now = System.monotonic_time(:millisecond)
+    {%{"limit" => limit, "now_ms" => now}, now}
+  end
+
+  defp queue_request(_, limit), do: {%{"limit" => limit}, nil}
+
+  defp decode_ready(result, scope, limit, store, nil), do: ready_inventory(result, scope, limit, store)
+
+  defp decode_ready(result, scope, limit, store, clock) do
+    row_field = if is_nil(store), do: "eligible", else: "admitted"
+
+    with {slots, legacy} when is_integer(slots) and slots >= 0 <- Map.pop(result, "available_slots"),
+         rows when is_integer(length(rows)) and length(rows) <= limit <- Map.get(legacy, row_field),
+         {:ok, stripped} <- collect(rows, &decode_scheduling(&1, clock)),
+         {bare, scheduling} <- Enum.unzip(stripped),
+         by_id = Map.new(scheduling),
+         true <- map_size(by_id) == length(rows),
+         {:ready, inventory} <- ready_inventory(Map.put(legacy, row_field, bare), scope, limit, store) do
+      {:ready, attach_scheduling(inventory, slots, by_id)}
+    else
+      _ -> {:error, :unverified}
+    end
+  end
+
+  defp decode_scheduling(%{"id" => id, "queued_at_ms" => time, "urgent" => urgent, "components" => components} = row, clock)
+       when is_integer(time) and time <= clock and is_boolean(urgent) do
+    if components?(components) do
+      bare = Map.drop(row, ["queued_at_ms", "urgent", "components"])
+      scheduling = %{queued_at_ms: time, urgent: urgent, components: components}
+      {:ok, {bare, {id, scheduling}}}
+    else
+      {:error, :unverified}
+    end
+  end
+
+  defp decode_scheduling(_, _), do: {:error, :unverified}
+
+  defp components?(components) do
+    references?(components, 256) and components != [] and Enum.uniq(components) == components and
+      Enum.all?(components, &(byte_size(&1) <= 256))
+  end
+
+  defp attach_scheduling(inventory, slots, by_id) do
+    eligible = Enum.map(inventory.eligible, &Map.merge(&1, Map.fetch!(by_id, &1.id)))
+    Map.merge(inventory, %{eligible: eligible, available_slots: slots})
+  end
 
   defp ready_inventory(
          %{"base" => base, "eligible" => eligible, "completed" => completed} = result,
@@ -164,23 +234,139 @@ defmodule SymphonyElixir.OperatorDeliveryAdapters do
   defp references?(values, limit) when is_list(values) and length(values) <= limit, do: Enum.all?(values, &reference?/1)
   defp references?(_, _), do: false
 
+  defp bind_speculation(adapters, %{speculative_validation: true, managed_validation: config} = settings, run) do
+    archive = config.settings.archive
+    capture = fn evidence -> archive.(Map.merge(evidence, %{purpose: :speculative, release_evidence: false})) end
+    tagged = %{config.settings | archive: capture}
+
+    Map.merge(adapters, %{
+      load_speculative: fn scope, limit, pending -> load_speculative(run, settings, scope, limit, pending) end,
+      validate_speculative: fn scope, candidate -> validate_speculative(settings, tagged, config.job, scope, candidate) end
+    })
+  end
+
+  defp bind_speculation(adapters, _, _), do: adapters
+
+  defp load_speculative(run, settings, scope, limit, pending) when is_integer(limit) and limit in 1..128 do
+    with true <- scope?(settings, scope),
+         {:ok, wire} <- predecessor_request(scope, pending),
+         {:ok, base_tree} <- read_base_tree(settings, wire["base"]),
+         {request, clock} = queue_request(settings, limit),
+         {:ok, reply} <- run.(scope, @projection_operation, Map.put(request, "predecessor", wire)) do
+      decode_projection(reply, wire, scope, limit, clock, base_tree)
+    else
+      _ -> {:error, :unverified}
+    end
+  end
+
+  defp load_speculative(_, _, _, _, _), do: {:error, :unverified}
+
+  defp predecessor_request(
+         %{repository: repo, target: target},
+         %{repository: repo, target: target, base: base, head: head, tree: tree}
+       ) do
+    if base != head and Enum.all?([base, head, tree], &sha?/1),
+      do: {:ok, %{"base" => base, "head" => head, "tree" => tree}},
+      else: {:error, :unverified}
+  end
+
+  defp predecessor_request(_, _), do: {:error, :unverified}
+
+  defp decode_projection(
+         %{
+           "status" => "speculative",
+           "actual_base" => observed,
+           "predecessor" => %{"base" => old, "candidate" => projected} = predecessor,
+           "base" => head,
+           "base_tree" => tree,
+           "available_slots" => slots
+         } = reply,
+         %{"base" => base, "head" => head, "tree" => tree},
+         scope,
+         limit,
+         clock,
+         base_tree
+       )
+       when map_size(reply) == 9 and map_size(predecessor) == 2 and is_integer(slots) and slots >= 0 do
+    with {:ok, %{head: ^base, tree: ^base_tree} = actual} <- decode_snapshot(observed),
+         {:ok, ^actual} <- decode_snapshot(old),
+         {:ok, %{head: ^head, tree: ^tree} = target} <- decode_snapshot(projected),
+         {:ready, inventory} <- projected_inventory(reply, scope, limit, clock),
+         true <- projected_changes?(inventory) do
+      projection = %{
+        actual_base: actual,
+        predecessor: %{base: actual, candidate: target},
+        base_tree: tree,
+        available_slots: slots
+      }
+
+      {:speculative, Map.merge(inventory, projection)}
+    else
+      _ -> {:error, :unverified}
+    end
+  end
+
+  defp decode_projection(_, _, _, _, _, _), do: {:error, :unverified}
+
+  defp projected_inventory(reply, scope, limit, clock) do
+    fields = ["actual_base", "predecessor", "base_tree"]
+    fields = if is_nil(clock), do: ["available_slots" | fields], else: fields
+    ready = reply |> Map.drop(fields) |> Map.put("status", "ready")
+    decode_ready(ready, scope, limit, nil, clock)
+  end
+
+  defp projected_changes?(inventory) do
+    Enum.uniq_by(inventory.eligible, & &1.id) == inventory.eligible and
+      Enum.uniq_by(inventory.eligible, & &1.commit) == inventory.eligible and
+      Enum.all?(inventory.eligible, &(&1.commit != inventory.base and not MapSet.member?(inventory.completed, &1.id)))
+  end
+
+  defp decode_snapshot(%{"head" => head, "tree" => tree} = snapshot) when map_size(snapshot) == 2 do
+    if sha?(head) and sha?(tree), do: {:ok, %{head: head, tree: tree}}, else: {:error, :unverified}
+  end
+
+  defp decode_snapshot(_), do: {:error, :unverified}
+
+  defp read_base_tree(settings, base) do
+    bounded(prepare_timeout(settings), fn ->
+      env =
+        System.get_env()
+        |> Map.new(fn {name, _} -> {name, nil} end)
+        |> Map.merge(%{
+          "PATH" => "/usr/bin:/bin",
+          "LC_ALL" => "C",
+          "GIT_CONFIG_NOSYSTEM" => "1",
+          "GIT_CONFIG_GLOBAL" => "/dev/null",
+          "GIT_NO_LAZY_FETCH" => "1",
+          "GIT_NO_REPLACE_OBJECTS" => "1",
+          "GIT_ALLOW_PROTOCOL" => ""
+        })
+
+      argv = ["-C", settings.checkout, "rev-parse", "--verify", "--end-of-options", base <> "^{tree}"]
+
+      with {<<tree::binary-size(40), "\n">>, 0} <- System.cmd("git", argv, env: env, stderr_to_stdout: true),
+           true <- sha?(tree) do
+        {:ok, tree}
+      else
+        _ -> {:error, :unverified}
+      end
+    end)
+  end
+
   defp prepare(settings, scope, base, changesets) do
     if scope?(settings, scope) and sha?(base) and changesets?(changesets) do
-      timeout = Map.get(settings, :prepare_timeout_ms, 15_000)
-      bounded_prepare(settings, base, changesets, timeout)
+      timeout = prepare_timeout(settings)
+      bounded(timeout, fn -> BatchCandidate.prepare(settings.checkout, base, changesets, settings.identity) end)
     else
       {:error, :unverified}
     end
   end
 
-  defp bounded_prepare(settings, base, changesets, timeout) do
-    tag = make_ref()
+  defp prepare_timeout(settings), do: Map.get(settings, :prepare_timeout_ms, 15_000)
 
-    {pid, reference} =
-      spawn_monitor(fn ->
-        result = BatchCandidate.prepare(settings.checkout, base, changesets, settings.identity)
-        exit({tag, result})
-      end)
+  defp bounded(timeout, action) do
+    tag = make_ref()
+    {pid, reference} = spawn_monitor(fn -> exit({tag, action.()}) end)
 
     receive do
       {:DOWN, ^reference, :process, ^pid, {^tag, result}} -> result
@@ -193,6 +379,7 @@ defmodule SymphonyElixir.OperatorDeliveryAdapters do
     end
   end
 
+  defp required_operations(%{speculative_validation: true}), do: [@projection_operation | List.delete(@operations, "delivery_validate")]
   defp required_operations(%{managed_validation: %{}}), do: List.delete(@operations, "delivery_validate")
   defp required_operations(_), do: @operations
 
@@ -207,12 +394,21 @@ defmodule SymphonyElixir.OperatorDeliveryAdapters do
 
   defp validation(_settings, run), do: fn scope, candidate -> validate(run, scope, candidate) end
 
+  defp validate_speculative(settings, managed, builder, scope, candidate) do
+    with {:ok, %{key: key} = receipt} <- validate_managed(settings, managed, builder, scope, candidate, :speculative),
+         true <- ValidationReuse.speculative_key?(key) do
+      {:ok, Map.put(receipt, :release_evidence, false)}
+    else
+      _ -> {:error, :unverified}
+    end
+  end
+
   defp validate_managed(settings, managed, builder, scope, candidate, purpose) do
     with true <- scope?(settings, scope),
          {:ok, _} <- encode_candidate(candidate),
          {:ok, job} <- builder.(scope, candidate),
-         {:ok, job} <- exact_validation_job(managed, scope, candidate, job, purpose) do
-      managed_verdict(ManagedValidation.run(managed, job), snapshot(scope, candidate))
+         {:ok, job} <- exact_validation_job(scope, candidate, job, purpose) do
+      managed_verdict(ManagedValidation.run(managed, job), snapshot(scope, candidate), purpose)
     else
       _ -> {:error, :unverified}
     end
@@ -220,24 +416,38 @@ defmodule SymphonyElixir.OperatorDeliveryAdapters do
     _, _ -> {:error, :unverified}
   end
 
-  defp managed_verdict({:passed, %{outcome: :passed, key: key}}, exact),
-    do: {:ok, %{snapshot: exact, outcome: :passed, key: key}}
+  defp managed_verdict({:passed, %{outcome: :passed, key: key}}, exact, purpose) do
+    if ValidationReuse.speculative_key?(key) == (purpose == :speculative),
+      do: {:ok, %{snapshot: exact, outcome: :passed, key: key}},
+      else: {:error, :unverified}
+  end
 
-  defp managed_verdict({:failed, %{candidate: %{head: head, tree: tree}, exit_code: 1}}, %{head: head, tree: tree} = exact),
-    do: {:failed, %{snapshot: exact, outcome: :failed, log_ref: nil}}
+  defp managed_verdict({:failed, %{candidate: %{head: head, tree: tree}, exit_code: 1} = evidence}, %{head: head, tree: tree} = exact, _),
+    do: {:failed, %{snapshot: exact, outcome: :failed, log_ref: Map.get(evidence, :log_ref)}}
 
-  defp managed_verdict(_, _), do: {:error, :unverified}
+  defp managed_verdict(_, _, _), do: {:error, :unverified}
 
-  defp exact_validation_job(managed, scope, %{head: head, tree: tree} = candidate, job, purpose) do
-    with %{candidate: %{head: ^head, tree: ^tree} = source, suite: suite, changed_paths: paths, owner: owner}
+  defp exact_validation_job(scope, %{head: head, tree: tree} = candidate, job, purpose) do
+    with %{candidate: %{head: ^head, tree: ^tree} = source, owner: owner}
          when is_binary(owner) and byte_size(owner) in 1..256 <- job,
          true <- map_size(source) == 2,
          %{validation_input: %{inputs: inputs} = input} when is_map(inputs) <- job,
-         {:selected, %{suites: [^suite], reuse_candidates: [^suite]}} <-
-           ValidationScope.select(paths, managed.components, managed.suites, managed.global_paths) do
+         false <- Map.has_key?(input, :purpose) do
       digest = identity_digest({:managed_delivery_v1, scope, candidate, purpose})
       owner = identity_digest({:managed_owner_v1, scope, candidate, purpose, owner})
-      {:ok, %{job | owner: owner, validation_input: %{input | inputs: Map.put(inputs, "symphony.exact-delivery", digest)}}}
+
+      input = %{input | inputs: Map.put(inputs, "symphony.exact-delivery", digest)}
+      input = if purpose == :speculative, do: Map.put(input, :purpose, :speculative), else: input
+
+      exact = %{
+        owner: owner,
+        complete: true,
+        cache_scope: scope,
+        fresh: purpose in [:final, :speculative] or Map.get(job, :fresh) == true,
+        validation_input: input
+      }
+
+      {:ok, Map.merge(job, exact)}
     else
       _ -> {:error, :unverified}
     end
@@ -255,7 +465,7 @@ defmodule SymphonyElixir.OperatorDeliveryAdapters do
   end
 
   defp validation_reply(%{"status" => "passed", "key" => key} = reply, scope, candidate) when map_size(reply) == 4 do
-    if reference?(key),
+    if publication_key?(key),
       do: {:ok, %{snapshot: snapshot(scope, candidate), outcome: :passed, key: key}},
       else: {:error, :unverified}
   end
@@ -360,7 +570,7 @@ defmodule SymphonyElixir.OperatorDeliveryAdapters do
   defp encode_intent(scope, %{id: id, candidate: candidate, validation_key: key} = intent) when map_size(intent) == 3 do
     with {:ok, json} <- encode_candidate(candidate),
          %{repository: repo, target: target} <- scope,
-         true <- reference?(key) and id == intent_id(repo, target, candidate) do
+         true <- publication_key?(key) and id == intent_id(repo, target, candidate) do
       {:ok, %{"id" => id, "candidate" => json, "validation_key" => key}}
     else
       _ -> {:error, :unverified}
@@ -371,7 +581,7 @@ defmodule SymphonyElixir.OperatorDeliveryAdapters do
 
   defp decode_intent(%{"id" => id, "candidate" => candidate, "validation_key" => key} = intent) when map_size(intent) == 3 do
     with {:ok, exact} <- decode_candidate(candidate),
-         true <- is_binary(id) and Regex.match?(~r/\A[0-9a-f]{64}\z/, id) and reference?(key) do
+         true <- is_binary(id) and Regex.match?(~r/\A[0-9a-f]{64}\z/, id) and publication_key?(key) do
       {:ok, %{id: id, candidate: exact, validation_key: key}}
     else
       _ -> {:error, :unverified}
@@ -490,10 +700,27 @@ defmodule SymphonyElixir.OperatorDeliveryAdapters do
 
   defp settings?(%{repository: repo, target: target, candidate_namespace: ns, actor_id: actor} = settings) do
     repo?(repo) and branches?(target, ns) and is_integer(actor) and actor > 0 and local_settings?(settings) and
-      validation_settings?(settings) and inventory_settings?(settings)
+      validation_settings?(settings) and inventory_settings?(settings) and adaptive_settings?(settings)
   end
 
   defp settings?(_), do: false
+
+  defp adaptive_settings?(settings) do
+    window_policy?(Map.get(settings, :integration_window)) and speculative_settings?(settings)
+  end
+
+  defp window_policy?(nil), do: true
+
+  defp window_policy?(policy) when is_map(policy) and map_size(policy) == 4 do
+    IntegrationWindow.decide([], Map.put(policy, :max_batch, 1), %{now_ms: 0, available_slots: 0}) == {:wait, :empty}
+  end
+
+  defp window_policy?(_), do: false
+
+  defp speculative_settings?(%{speculative_validation: true, managed_validation: %{settings: %{archive: archive}}}),
+    do: is_function(archive, 1)
+
+  defp speculative_settings?(settings), do: Map.get(settings, :speculative_validation, false) == false
 
   defp inventory_settings?(%{repository: repository, changeset_inventory: %ChangesetStore{repository: repository}}),
     do: true
@@ -544,6 +771,8 @@ defmodule SymphonyElixir.OperatorDeliveryAdapters do
   defp absolute?(value), do: is_binary(value) and String.starts_with?(value, "/") and not String.contains?(value, <<0>>)
   defp repo?(value), do: is_binary(value) and Regex.match?(~r/\A[A-Za-z0-9-]+\/[A-Za-z0-9_-][A-Za-z0-9_.-]*\z/, value)
   defp sha?(value), do: is_binary(value) and Regex.match?(~r/\A[0-9a-f]{40}\z/, value)
+
+  defp publication_key?(key), do: reference?(key) and not ValidationReuse.speculative_key?(key)
 
   defp reference?(value) do
     is_binary(value) and byte_size(value) in 1..512 and String.valid?(value) and

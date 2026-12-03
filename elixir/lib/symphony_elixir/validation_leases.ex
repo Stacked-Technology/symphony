@@ -38,6 +38,12 @@ defmodule SymphonyElixir.ValidationLeases do
   @spec reserve(GenServer.server(), term(), owner(), term()) :: {:ok, lease()} | {:error, term()} | :uncacheable
   def reserve(server, input, owner, observed \\ nil), do: GenServer.call(server, {input, owner, {:reserve, observed}})
 
+  @doc "Read an authenticated completed receipt without reserving or dispatching anything."
+  @spec completed_receipt(GenServer.server(), term(), owner(), term()) ::
+          {:ok, ValidationReuse.receipt()} | :miss | :uncacheable | {:error, term()}
+  def completed_receipt(server, input, owner, observed),
+    do: GenServer.call(server, {input, owner, {:completed_receipt, observed}})
+
   @doc "Give the bound owner permission to dispatch exactly once."
   @spec start(GenServer.server(), term(), owner()) :: {:ok, :dispatch} | {:error, term()} | :uncacheable
   def start(server, input, owner), do: GenServer.call(server, {input, owner, :start})
@@ -88,6 +94,12 @@ defmodule SymphonyElixir.ValidationLeases do
   defp apply_action({:reserve, observed}, entry, state, {_key, input, _owner}) do
     {:ok, existing(entry, state, input, observed)}
   end
+
+  defp apply_action({:completed_receipt, observed}, {:completed, _owner, receipt}, state, {_key, input, _caller}) do
+    if trusted_receipt?(state, input, receipt, observed), do: {:ok, receipt}, else: :miss
+  end
+
+  defp apply_action({:completed_receipt, _}, _, _, _), do: :miss
 
   defp apply_action(:start, {:queued, owner}, state, {key, _input, owner}) do
     persist(state, key, {:running, owner, state.boot}, :dispatch)

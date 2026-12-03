@@ -33,7 +33,23 @@ defmodule SymphonyElixir.IntegrationWindow do
   @type predecessor :: %{base: snapshot(), candidate: snapshot()}
   @type speculation :: %{actual_base: snapshot(), target: snapshot(), release_evidence: false}
 
-  @spec decide([change()], policy(), availability()) :: window()
+  @doc false
+  @spec valid_policy?(term()) :: boolean()
+  def valid_policy?(%{
+        max_batch: size,
+        max_wait_ms: wait,
+        budget: budget,
+        default_cost: default,
+        component_costs: costs
+      }) do
+    is_integer(size) and size > 0 and nonnegative?(wait) and nonnegative?(budget) and
+      cost?(default) and is_map(costs) and not is_struct(costs) and
+      Enum.all?(costs, fn {label, cost} -> label?(label) and cost?(cost) end)
+  end
+
+  def valid_policy?(_), do: false
+
+  @spec decide(term(), term(), term()) :: window()
   def decide(changes, policy, %{now_ms: now, available_slots: slots})
       when is_list(changes) and is_integer(now) and is_integer(slots) and slots >= 0 do
     if valid_policy?(policy) and valid_changes?(changes, now) do
@@ -50,7 +66,7 @@ defmodule SymphonyElixir.IntegrationWindow do
           {:ok, speculation()} | {:wait, :disabled | :unproven_predecessor}
   def speculate(true, actual, %{base: base, candidate: candidate}, expected) do
     if exact?(actual, base) and exact?(candidate, expected) and candidate.head != base.head do
-      {:ok, %{actual_base: actual, target: candidate, release_evidence: false}}
+      {:ok, %{actual_base: Map.take(actual, [:head, :tree]), target: Map.take(candidate, [:head, :tree]), release_evidence: false}}
     else
       {:wait, :unproven_predecessor}
     end
@@ -72,7 +88,11 @@ defmodule SymphonyElixir.IntegrationWindow do
   def reconcile(_, _), do: :invalidate
 
   defp decide_verified([], _, _, _), do: {:wait, :empty}
-  defp decide_verified(_, _, _, 0), do: {:wait, :no_slots}
+
+  defp decide_verified(changes, policy, now, 0) do
+    deadline = deadline(changes, policy)
+    if now < deadline, do: {:wait, {:until_ms, deadline}}, else: {:wait, :no_slots}
+  end
 
   defp decide_verified(changes, policy, now, _slots) do
     through_urgent = Enum.find_index(changes, & &1.urgent)
@@ -90,7 +110,7 @@ defmodule SymphonyElixir.IntegrationWindow do
           else: {:halt, acc}
       end)
 
-    deadline = Enum.min_by(changes, & &1.queued_at_ms).queued_at_ms + policy.max_wait_ms
+    deadline = deadline(changes, policy)
     count = length(selected)
 
     case reason(through_urgent, deadline, now, count, length(bounded), policy.max_batch) do
@@ -107,6 +127,8 @@ defmodule SymphonyElixir.IntegrationWindow do
          }}
     end
   end
+
+  defp deadline(changes, policy), do: Enum.min_by(changes, & &1.queued_at_ms).queued_at_ms + policy.max_wait_ms
 
   defp reason(urgent, deadline, now, count, bounded, cap) do
     cond do
@@ -128,19 +150,6 @@ defmodule SymphonyElixir.IntegrationWindow do
       end
     end)
   end
-
-  defp valid_policy?(%{
-         max_batch: size,
-         max_wait_ms: wait,
-         budget: budget,
-         default_cost: default,
-         component_costs: costs
-       }) do
-    is_integer(size) and size > 0 and nonnegative?(wait) and nonnegative?(budget) and
-      cost?(default) and is_map(costs) and Enum.all?(costs, fn {label, cost} -> label?(label) and cost?(cost) end)
-  end
-
-  defp valid_policy?(_), do: false
 
   defp valid_changes?(changes, now) do
     Enum.all?(changes, &change?(&1, now)) and Enum.uniq_by(changes, & &1.id) == changes

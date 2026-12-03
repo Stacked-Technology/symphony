@@ -107,6 +107,36 @@ defmodule SymphonyElixir.BatchIsolationTest do
     assert_attempts([[:a]])
   end
 
+  test "isolates a transitive dependency group as one unit while preserving original probe order" do
+    group = [:prerequisite, :feature, :extension]
+    order = [:prerequisite, :independent, :feature, :extension]
+    dependencies = %{feature: [:prerequisite, :prerequisite], extension: [:feature]}
+    validate = recording(fn ids -> if :extension in ids, do: {:error, :failed_group}, else: :ok end)
+
+    assert {:ok, %{changesets: [[:independent]], excluded: [{^group, {:fails_alone, :failed_group}}], validations: 4}} =
+             BatchIsolation.run(order, validate, 8, dependencies)
+
+    assert_attempts([order, group, [:independent], [:independent]])
+  end
+
+  test "does not probe with missing, invalid or later prerequisites" do
+    validate = recording(fn _ -> :ok end)
+
+    for dependencies <- [%{b: [:outside]}, %{a: [:b]}, %{a: [:a]}, %{b: [:a | :broken]}, %{c: []}] do
+      assert {:error, :invalid_request} = BatchIsolation.run([:a, :b], validate, 8, dependencies)
+    end
+
+    assert_attempts([])
+  end
+
+  test "requires a valid dependency request and a callable validator for a grouped run" do
+    validate = recording(fn _ -> :ok end)
+    assert BatchIsolation.run([:prerequisite], nil, 4, %{}) == {:error, :invalid_request}
+    assert BatchIsolation.run([], validate, 4, %{}) == {:error, :invalid_request}
+    assert BatchIsolation.run([:prerequisite], validate, 4, :unverified) == {:error, :invalid_request}
+    assert_attempts([])
+  end
+
   defp recording(validate) do
     fn changesets ->
       send(self(), {:validation, changesets})

@@ -1,7 +1,7 @@
 defmodule SymphonyElixir.DeliveryCycleTest do
-  use ExUnit.Case, async: true
+  use ExUnit.Case, async: false
 
-  alias SymphonyElixir.DeliveryCycle
+  alias SymphonyElixir.{BatchIsolation, DeliveryCycle}
 
   @base String.duplicate("a", 40)
   @head String.duplicate("b", 40)
@@ -38,8 +38,75 @@ defmodule SymphonyElixir.DeliveryCycleTest do
     refute_received {:reconcile, _, _}
   end
 
+  test "a direct tick leaves deferred speculation to the supervised owner" do
+    predecessor = %{base: @base, head: @head, tree: @tree}
+    deferred = {:speculative, predecessor, fn -> flunk("fetched a projection without an owner") end}
+
+    callbacks =
+      adapters(load: deferred)
+      |> Map.put(:validate_speculative, fn _, _ -> flunk("dispatched without an owner") end)
+
+    assert {:waiting, :predecessor} = DeliveryCycle.tick(@settings, callbacks)
+  end
+
+  test "malformed ready inventory and window metadata never reach preparation" do
+    assert {:held, :invalid_inventory} =
+             DeliveryCycle.tick(@settings, adapters(load: {:ready, %{@state | completed: ["a"]}}))
+
+    window = %{max_wait_ms: 1_000, budget: 4, default_cost: %{validation: 1, conflict: 1}, component_costs: %{}}
+    callbacks = Map.put(adapters(), :integration_window, window)
+    assert {:held, :invalid_integration_window} = DeliveryCycle.tick(@settings, callbacks)
+    refute_received {:prepare, _, _, _}
+    refute_received {:claim, _, _}
+  end
+
+  test "speculation guards leave the predecessor pending without preparing or claiming work" do
+    summary = projected_summary()
+    predecessor = %{base: @base, head: @head, tree: @tree}
+    project = fn -> flunk("projection fetched without a speculative validator") end
+
+    for load <- [{:speculative, predecessor, project}, {:speculative, summary}] do
+      assert {:held, :speculation_unverified} = DeliveryCycle.tick(@settings, adapters(load: load))
+    end
+
+    for {update, expected} <- [
+          {%{available_slots: 0}, {:waiting, :no_slots}},
+          {%{base_tree: @base}, {:held, :speculation_unverified}},
+          {%{completed: ["a"]}, {:held, :invalid_inventory}},
+          {%{eligible: [@b]}, :idle}
+        ] do
+      callbacks =
+        adapters(load: {:speculative, Map.merge(summary, update)})
+        |> Map.put(:validate_speculative, fn _, _ -> flunk("validated an ineligible projection") end)
+
+      assert ^expected = DeliveryCycle.tick(@settings, callbacks)
+    end
+
+    refute_received {:prepare, _, _, _}
+    refute_received {:claim, _, _}
+  end
+
+  test "a speculative pass for the wrong tree cannot be used as evidence" do
+    candidate = %{@candidate | base: @head, head: String.duplicate("f", 40)}
+    receipt = %{outcome: :passed, key: "speculative-proof", snapshot: Map.put(isolated_snapshot(candidate), :tree, @base)}
+    test = self()
+
+    callbacks =
+      adapters(load: {:speculative, projected_summary()}, prepare: {:ok, candidate})
+      |> Map.put(:validate_speculative, fn @scope, ^candidate ->
+        send(test, :checked_projection)
+        {:ok, receipt}
+      end)
+
+    assert {:held, :speculative_validation_unconfirmed} = DeliveryCycle.tick(@settings, callbacks, fn _ -> true end)
+    assert_received :checked_projection
+    refute_received {:claim, _, _}
+    refute_received {:publish, _, _}
+  end
+
   test "a lost response is reconciled read-only and never re-published on the next tick" do
     assert {:held, :publication_unconfirmed} = DeliveryCycle.tick(@settings, adapters(publish: :unknown))
+    assert_received {:prepare, @scope, @base, [@commit_a, @commit_b]}
     assert_received {:claim, @scope, intent}
     assert_received {:publish, @scope, ^intent}
     refute_received {:finish, _, _, _}
@@ -47,6 +114,14 @@ defmodule SymphonyElixir.DeliveryCycleTest do
     assert {:published, @url} = DeliveryCycle.tick(@settings, adapters(load: {:pending, intent}))
     assert_received {:reconcile, @scope, ^intent}
     refute_received {:publish, _, _}
+
+    invalid_schedule = %{integration_window: false, validate_speculative: fn -> :ok end}
+    assert {:published, @url} = DeliveryCycle.tick(@settings, Map.merge(adapters(load: {:pending, intent}), invalid_schedule))
+    assert_received {:reconcile, @scope, ^intent}
+    refute_received {:publish, _, _}
+
+    assert {:held, :invalid_integration_window} = DeliveryCycle.tick(@settings, Map.merge(adapters(), invalid_schedule))
+    refute_received {:prepare, _, _, _}
 
     assert {:held, :pending_intent_unverified} =
              DeliveryCycle.tick(@settings, adapters(load: {:pending, %{intent | id: @base}}))
@@ -170,7 +245,7 @@ defmodule SymphonyElixir.DeliveryCycleTest do
              DeliveryCycle.tick(@settings, isolated_adapters(result: :all_fail, record: {:error, :unavailable}))
   end
 
-  test "unproven isolation, dependency-sensitive failures and exhausted budget never blame a worker" do
+  test "unproven isolation and exhausted budget never blame a worker" do
     isolated = isolated_adapters()
     assert {:held, :isolation_unverified} = DeliveryCycle.tick(@settings, Map.delete(isolated, :failure_isolation))
     invalid = %{isolated | failure_isolation: :not_configured}
@@ -195,6 +270,18 @@ defmodule SymphonyElixir.DeliveryCycleTest do
     refute_received {:publish, _, _}
   end
 
+  @tag :tmp_dir
+  test "dependency isolation without grouped support does not try individual probes", %{tmp_dir: dir} do
+    callbacks = isolated_adapters(dependencies: ["a"])
+
+    with_legacy_isolation(dir, fn ->
+      assert {:held, :isolation_unverified} = DeliveryCycle.tick(@settings, callbacks)
+      refute_received {:probe, _, _}
+      refute_received {:routed, _, _}
+      refute_received {:claim, _, _}
+    end)
+  end
+
   test "failure of the fresh final combined check or durable route blocks subset publication" do
     for overrides <- [[final: :bad], [final: :invalid_receipt], [record: {:error, :unavailable}]] do
       assert {:held, :isolated_publication_unverified} = DeliveryCycle.tick(@settings, isolated_adapters(overrides))
@@ -202,6 +289,65 @@ defmodule SymphonyElixir.DeliveryCycleTest do
 
     refute_received {:claim, _, _}
     refute_received {:publish, _, _}
+  end
+
+  defp with_legacy_isolation(dir, run) do
+    assert Code.ensure_loaded?(BatchIsolation)
+
+    if function_exported?(BatchIsolation, :run, 4) do
+      {BatchIsolation, original, beam} = :code.get_object_code(BatchIsolation)
+      # Preserve the real counters from tests that ran before the code swap.
+      compiled? = :code.which(BatchIsolation) == :cover_compiled
+      counts = String.to_charlist(Path.join(dir, "isolation.coverdata"))
+      if compiled?, do: assert(:cover.export(counts, BatchIsolation) == :ok)
+
+      legacy = legacy_isolation_beam()
+      assert :code.soft_purge(BatchIsolation)
+      assert {:module, BatchIsolation} = :code.load_binary(BatchIsolation, ~c"legacy_isolation", legacy)
+
+      try do
+        run.()
+      after
+        assert :code.soft_purge(BatchIsolation)
+
+        if compiled? do
+          assert {:ok, BatchIsolation} = :cover.compile_beam(beam)
+          assert :ok = :cover.import(counts)
+        else
+          assert {:module, BatchIsolation} = :code.load_binary(BatchIsolation, beam, original)
+        end
+
+        assert :code.soft_purge(BatchIsolation)
+      end
+    else
+      run.()
+    end
+  end
+
+  defp legacy_isolation_beam do
+    arguments = List.duplicate({:var, 1, :_}, 3)
+
+    {:ok, BatchIsolation, beam} =
+      :compile.forms([
+        {:attribute, 1, :module, BatchIsolation},
+        {:attribute, 1, :export, [run: 3]},
+        {:function, 1, :run, 3, [{:clause, 1, arguments, [], [{:atom, 1, :unexpected_independent_isolation}]}]}
+      ])
+
+    beam
+  end
+
+  defp projected_summary do
+    actual = %{head: @base, tree: @commit_a}
+    target = %{head: @head, tree: @tree}
+
+    Map.merge(@state, %{
+      base: target.head,
+      base_tree: target.tree,
+      actual_base: actual,
+      predecessor: %{base: actual, candidate: target},
+      available_slots: 1
+    })
   end
 
   defp isolated_adapters(opts \\ []) do

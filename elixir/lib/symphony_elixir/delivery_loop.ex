@@ -3,10 +3,12 @@ defmodule SymphonyElixir.DeliveryLoop do
   Opt-in supervisor child for single-owner delivery ticks.
 
   The timer starts one monitored tick at a time and does not queue missed
-  intervals. Pause drains an in-flight tick and stops admitting new ones.
-  Stop refuses until that drain is complete. If a tick dies or times out,
-  the next tick uses the adapter's durable state; it does not repeat any
-  in-memory work or infer that a remote action did not happen.
+  intervals. An adaptive window can bring the next poll forward to the
+  queue deadline. Pause drains an in-flight tick and stops admitting new
+  ones. Stop refuses until that drain is complete. If a tick dies or times
+  out, the next tick uses the adapter's durable state. A speculative attempt
+  is marked before it starts so the loop does not repeat it for the same
+  in-flight predecessor, even if the tick dies.
 
   This local driver is not a distributed lease. The persistent store must
   enforce one active publication intent per repository and target even
@@ -72,6 +74,7 @@ defmodule SymphonyElixir.DeliveryLoop do
         paused: false,
         next: nil,
         worker: nil,
+        last_speculation: nil,
         last_result: nil
       }
 
@@ -99,6 +102,13 @@ defmodule SymphonyElixir.DeliveryLoop do
 
   def handle_call(:stop, _from, state), do: {:reply, {:error, :in_flight}, paused(state)}
 
+  def handle_call({:admit_speculation, proof}, {pid, _}, %{worker: %{pid: pid, outcome: :no_result}} = state)
+      when proof != state.last_speculation do
+    {:reply, true, %{state | last_speculation: proof}}
+  end
+
+  def handle_call({:admit_speculation, _}, _from, state), do: {:reply, false, state}
+
   @impl true
   def handle_info({:delivery_tick, token}, %{next: {token, _}, worker: nil, paused: false} = state) do
     parent = self()
@@ -106,7 +116,12 @@ defmodule SymphonyElixir.DeliveryLoop do
     {pid, monitor} =
       :erlang.spawn_opt(
         fn ->
-          result = DeliveryCycle.tick(state.settings, state.adapters)
+          admit = fn
+            {:skip_projection, predecessor} -> attempted?(state.last_speculation, predecessor)
+            proof -> GenServer.call(parent, {:admit_speculation, proof})
+          end
+
+          result = DeliveryCycle.tick(state.settings, state.adapters, admit)
           send(parent, {:delivery_result, self(), result})
         end,
         [:link, :monitor]
@@ -129,7 +144,7 @@ defmodule SymphonyElixir.DeliveryLoop do
   def handle_info({:DOWN, monitor, :process, pid, reason}, %{worker: %{monitor: monitor, pid: pid} = worker} = state) do
     cancel(state.clock, worker.timer)
     result = outcome(worker.outcome, reason)
-    {:noreply, schedule(%{state | worker: nil, last_result: result}, state.interval)}
+    {:noreply, schedule(%{state | worker: nil, last_result: result}, next_delay(result, state.interval))}
   end
 
   def handle_info(_message, state), do: {:noreply, state}
@@ -146,9 +161,19 @@ defmodule SymphonyElixir.DeliveryLoop do
     :ok
   end
 
+  defp attempted?(%{actual_base: %{head: base}, target: %{head: head, tree: tree}}, %{base: base, head: head, tree: tree}), do: true
+  defp attempted?(_, _), do: false
+
   defp outcome({:result, result}, :normal), do: result
   defp outcome(:timed_out, _), do: {:held, :tick_timed_out}
   defp outcome(_, _), do: {:held, :tick_failed}
+
+  defp next_delay({:waiting, {:until_ms, deadline}}, interval) do
+    remaining = deadline - System.monotonic_time(:millisecond)
+    min(interval, max(remaining, 0))
+  end
+
+  defp next_delay(_result, interval), do: interval
 
   defp paused(state) do
     cancel(state.clock, state.next)

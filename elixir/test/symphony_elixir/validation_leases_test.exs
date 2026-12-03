@@ -50,6 +50,18 @@ defmodule SymphonyElixir.ValidationLeasesTest do
     assert {:ok, {:reserved, "other"}} = ValidationLeases.reserve(server, %{input | architecture: "amd64"}, "other")
   end
 
+  test "completed receipt lookup never advances a lease and requires its observed artifact bytes", ctx do
+    %{server: server, input: input, observed: observed, receipt: receipt} = ctx
+    assert :miss = ValidationLeases.completed_receipt(server, input, "reader", observed)
+    assert {:ok, {:reserved, "producer"}} = ValidationLeases.reserve(server, input, "producer")
+    assert :miss = ValidationLeases.completed_receipt(server, input, "reader", observed)
+    assert {:ok, :dispatch} = ValidationLeases.start(server, input, "producer")
+    assert :miss = ValidationLeases.completed_receipt(server, input, "reader", observed)
+    assert {:ok, :completed} = ValidationLeases.complete(server, input, "producer", receipt, observed)
+    assert :miss = ValidationLeases.completed_receipt(server, input, "reader", %{})
+    assert {:ok, ^receipt} = ValidationLeases.completed_receipt(server, input, "reader", observed)
+  end
+
   test "only retires a queued snapshot for a separately queued, distinct replacement", %{server: server, input: input} do
     newer = %{input | inputs: %{"source" => ValidationReuse.digest("snapshot two")}}
     {:ok, next} = ValidationReuse.key(newer)
