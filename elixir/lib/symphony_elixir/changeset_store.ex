@@ -305,13 +305,13 @@ defmodule SymphonyElixir.ChangesetStore do
   defp identity?(value), do: is_binary(value) and String.valid?(value) and String.trim(value) != "" and not String.contains?(value, [<<0>>, "\r", "\n"])
   defp oid?(value), do: is_binary(value) and Regex.match?(~r/\A[0-9a-f]{40}(?:[0-9a-f]{24})?\z/, value)
   defp key?(value), do: is_binary(value) and Regex.match?(~r/\A[0-9a-f]{64}\z/, value)
-  defp changeset_keys?([_ | _] = keys), do: unique_keys?(keys, MapSet.new())
+  defp changeset_keys?([_ | _] = keys), do: unique_keys?(keys, %{})
   defp changeset_keys?(_), do: false
 
   defp unique_keys?([], _seen), do: true
 
   defp unique_keys?([key | rest], seen) do
-    key?(key) and not MapSet.member?(seen, key) and unique_keys?(rest, MapSet.put(seen, key))
+    key?(key) and not Map.has_key?(seen, key) and unique_keys?(rest, Map.put(seen, key, true))
   end
 
   defp unique_keys?(_, _seen), do: false
