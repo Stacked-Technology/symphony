@@ -103,6 +103,107 @@ defmodule SymphonyElixir.GitHub.OperatorBatchProgressTest do
     refute_received {:gh, _}
   end
 
+  test "readiness returns only observed current ready, including races", %{adapters: adapters} do
+    adapters = %{adapters | claim: fn :mark_ready, @candidate -> :dispatch end}
+    draft = observation(:draft)
+    ready = observation(:ready)
+    stale = observation(:ready, @other)
+
+    for {sequence, expected, wrote} <- [
+          {[draft, draft, ready], {:ok, :ready}, true},
+          {[draft, draft, stale], {:hold, :stale_candidate}, true},
+          {[draft, stale], {:hold, :stale_candidate}, false},
+          {[draft, ready], {:ok, :ready}, false}
+        ] do
+      assert expected == tick(with_reads(adapters, sequence))
+
+      if wrote do
+        assert_received :mark_ready
+      else
+        refute_received :mark_ready
+      end
+    end
+  end
+
+  test "admission rechecks base before requesting, and thrown uncertainty holds", %{adapters: adapters} do
+    assert {:hold, :stale_candidate} ==
+             tick(with_reads(adapters, [observation(:ready), observation(:ready, @other)]))
+
+    refute_received :request_admission
+    assert {:hold, :observation_or_write_uncertain} == tick(%{adapters | read: fn _ -> throw(:offline) end})
+  end
+
+  test "invalid settings and shapes do not even read", %{adapters: adapters} do
+    broken = %{adapters | read: fn _ -> flunk("must not read invalid request") end}
+    invalid = {:error, :invalid_batch_progress_request}
+    assert invalid == tick(nil)
+    assert invalid == tick(broken, %{})
+    assert invalid == OperatorBatchProgress.tick(@settings, %{@candidate | number: 0}, nil, broken)
+
+    invalid_repo = "other repo"
+
+    assert invalid ==
+             OperatorBatchProgress.tick(
+               %{@settings | repository: invalid_repo},
+               %{@candidate | repository: invalid_repo},
+               nil,
+               broken
+             )
+  end
+
+  test "an uncertain merged attempt reconciles exact proof and never writes on later ticks", %{
+    agent: agent,
+    adapters: adapters,
+    tmp_dir: dir
+  } do
+    {:ok, journal} = ReleaseMergeJournal.start_link(Path.join(dir, "release.dets"))
+    assert {:ok, :dispatch} = ReleaseMergeJournal.claim(journal, Map.put(@candidate, :mode, :merge))
+    Agent.update(agent, &%{&1 | phase: :merged, base: @other, admission: evidence(:passed), review: evidence(:approved)})
+    owner = self()
+
+    runner = fn _, args, _ ->
+      method = Enum.at(args, 10)
+      send(owner, {:github, method})
+
+      case {method, List.last(args)} do
+        {"GET", "/repos/" <> @repo <> "/pulls/17"} ->
+          json(merged_pr())
+
+        {"GET", "/repos/" <> @repo <> "/git/commits/" <> @other} ->
+          json(%{"tree" => %{"sha" => @tree}, "sha" => @other, "parents" => [%{"sha" => @base}, %{"sha" => @head}]})
+
+        _ ->
+          {:error, :unknown}
+      end
+    end
+
+    config = Map.put(@settings, :runner, runner)
+    assert {:ok, {:merged, @other}} = tick(adapters, config, journal)
+    assert {:ok, {:merged, @other}} = tick(adapters, config, journal)
+    refute_received {:github, "PUT"}
+  end
+
+  defp merged_pr do
+    %{
+      "number" => 17,
+      "state" => "closed",
+      "draft" => false,
+      "merged" => true,
+      "base" => %{"ref" => @target, "sha" => @base, "repo" => %{"full_name" => @repo}},
+      "head" => %{"sha" => @head, "repo" => %{"full_name" => @repo}},
+      "merge_commit_sha" => @other
+    }
+  end
+
+  defp json(value), do: {:ok, Jason.encode!(value)}
+
+  defp observation(phase, base \\ @base), do: {:ok, %{candidate: @candidate, state: phase, current_base: base}}
+
+  defp with_reads(adapters, observations) do
+    {:ok, state} = Agent.start_link(fn -> observations end)
+    %{adapters | read: fn @candidate -> Agent.get_and_update(state, fn [next | tail] -> {next, tail} end) end}
+  end
+
   defp evidence(outcome, candidate \\ @candidate), do: {:ok, %{candidate: candidate, outcome: outcome, evidence: "run-id"}}
   defp tick(adapters, settings \\ @settings, journal \\ nil), do: OperatorBatchProgress.tick(settings, @candidate, journal, adapters)
 
