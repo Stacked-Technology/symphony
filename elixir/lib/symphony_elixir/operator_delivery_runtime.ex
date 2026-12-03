@@ -30,6 +30,15 @@ defmodule SymphonyElixir.OperatorDeliveryRuntime do
   from the trusted operator account; neither startup form loads a private
   config selected by a worker, and ordinary startup stays disabled unless
   explicitly configured.
+
+  To opt into failure isolation, configure managed validation in `:settings`
+  and a private `:failure_isolation` map: a bounded `:max_validations`, an
+  `:evidence` callback for trusted ordered submissions/logs, and a `:record`
+  callback that atomically records exact routes and leaves unimplicated work
+  queued. The runtime binds the same managed validator to exact subset
+  candidates; callbacks must not publish, assign credentials to workers, or
+  represent an unavailable validation as a failed test. Without these
+  settings the normal external launcher behavior is unchanged.
   """
   use Supervisor
 
@@ -148,9 +157,26 @@ defmodule SymphonyElixir.OperatorDeliveryRuntime do
 
   defp build(config, publisher) do
     with {:ok, delivery} <- OperatorDeliveryAdapters.build(Map.put(config.settings, :publication, publisher), config.command, command(config)),
-         {:ok, progress} <- OperatorProgressAdapters.build(config.settings, config.command, command(config)) do
+         {:ok, progress} <- OperatorProgressAdapters.build(config.settings, config.command, command(config)),
+         {:ok, delivery} <- bind_isolation(config, delivery) do
       {:ok, {delivery, progress}}
     end
+  end
+
+  defp bind_isolation(
+         %{failure_isolation: %{max_validations: budget, evidence: evidence, record: record} = isolation} = config,
+         delivery
+       )
+       when map_size(isolation) == 3 and budget in 3..64 and is_function(evidence, 2) and is_function(record, 3) do
+    with {:ok, validate} <- OperatorDeliveryAdapters.isolation_validator(config.settings) do
+      {:ok, Map.put(delivery, :failure_isolation, Map.put(isolation, :validate, validate))}
+    end
+  end
+
+  defp bind_isolation(config, delivery) do
+    if Map.has_key?(config, :failure_isolation),
+      do: {:error, :invalid_failure_isolation},
+      else: {:ok, delivery}
   end
 
   defp command(config), do: Map.get(config, :command_runner, &TrustedAdapterCommand.run/3)

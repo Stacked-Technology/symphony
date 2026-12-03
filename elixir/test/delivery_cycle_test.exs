@@ -129,6 +129,144 @@ defmodule SymphonyElixir.DeliveryCycleTest do
     refute_received {:publish, _, _}
   end
 
+  test "isolates a known failing combined candidate without retesting it, then publishes only the fresh passing subset" do
+    assert {:published, @url} = DeliveryCycle.tick(@settings, isolated_adapters())
+    assert_received {:probe, :probe, %{changesets: [@commit_a]}}
+    assert_received {:probe, :probe, %{changesets: [@commit_b]}}
+    assert_received {:probe, :final, %{base: @base, changesets: [@commit_a]} = retained}
+    assert_received {:routed, @scope, @candidate, [route]}
+
+    assert route == %{
+             kind: :fails_alone,
+             submission: %{changeset: "b", issue_id: "issue-b", worker_id: "worker-b"},
+             with_changesets: [],
+             log_ref: "receipt-1"
+           }
+
+    assert_received {:claim, @scope, %{candidate: ^retained, validation_key: "final-check"} = intent}
+    assert_received {:publish, @scope, ^intent}
+    refute_received {:probe, _, _}
+    refute_received {:publish, _, _}
+  end
+
+  test "a prefix interaction does not blame passing changes and an unknown publication only reconciles" do
+    isolated = isolated_adapters(result: :interaction, publish: :unknown)
+    assert {:held, :publication_unconfirmed} = DeliveryCycle.tick(@settings, isolated)
+    assert_received {:routed, @scope, @candidate, [%{kind: :interaction, with_changesets: ["a"]}]}
+    assert_received {:publish, @scope, intent}
+    assert {:published, @url} = DeliveryCycle.tick(@settings, %{isolated | load: fn _, _ -> {:pending, intent} end})
+    assert_received {:reconcile, @scope, ^intent}
+    refute_received {:publish, _, _}
+  end
+
+  test "all isolated failures route without claiming a publication" do
+    assert :failures_recorded = DeliveryCycle.tick(@settings, isolated_adapters(result: :all_fail))
+    assert_received {:routed, @scope, @candidate, routes}
+    assert Enum.map(routes, & &1.submission.changeset) == ["a", "b"]
+    refute_received {:claim, _, _}
+    refute_received {:publish, _, _}
+
+    assert {:held, :failure_routing_unconfirmed} =
+             DeliveryCycle.tick(@settings, isolated_adapters(result: :all_fail, record: {:error, :unavailable}))
+  end
+
+  test "unproven isolation, dependency-sensitive failures and exhausted budget never blame a worker" do
+    isolated = isolated_adapters()
+    assert {:held, :isolation_unverified} = DeliveryCycle.tick(@settings, Map.delete(isolated, :failure_isolation))
+    invalid = %{isolated | failure_isolation: :not_configured}
+    assert {:held, :invalid_settings} = DeliveryCycle.tick(@settings, invalid)
+
+    for {overrides, reason} <- [
+          {[original: %{@snapshot | tree: @base}], :isolation_unverified},
+          {[evidence: [], dependencies: ["a"]], :isolation_unverified},
+          {[evidence: :bad], :isolation_unverified},
+          {[evidence: [%{changeset: "a"}, %{changeset: "alien"}]], :isolation_unverified},
+          {[budget: 3], :isolation_unverified},
+          {[result: :failed_snapshot_drift], :isolation_unverified},
+          {[result: :pass_snapshot_drift], :isolation_unverified},
+          {[result: :unknown], :isolation_unverified},
+          {[preparation: :unavailable], :isolation_unverified}
+        ] do
+      assert {:held, ^reason} = DeliveryCycle.tick(@settings, isolated_adapters(overrides))
+    end
+
+    refute_received {:routed, _, _, _}
+    refute_received {:claim, _, _}
+    refute_received {:publish, _, _}
+  end
+
+  test "failure of the fresh final combined check or durable route blocks subset publication" do
+    for overrides <- [[final: :bad], [final: :invalid_receipt], [record: {:error, :unavailable}]] do
+      assert {:held, :isolated_publication_unverified} = DeliveryCycle.tick(@settings, isolated_adapters(overrides))
+    end
+
+    refute_received {:claim, _, _}
+    refute_received {:publish, _, _}
+  end
+
+  defp isolated_adapters(opts \\ []) do
+    receiver = self()
+    deps = Keyword.get(opts, :dependencies, [])
+    state = %{@state | eligible: [@a, %{@b | dependencies: deps, priority: 0}]}
+    evidence = [%{changeset: "a", issue_id: "issue-a", worker_id: "worker-a"}, %{changeset: "b", issue_id: "issue-b", worker_id: "worker-b"}]
+
+    isolation = %{
+      max_validations: Keyword.get(opts, :budget, 10),
+      evidence: fn @scope, @candidate -> {:ok, Keyword.get(opts, :evidence, evidence), %{"log-1" => "receipt-1"}} end,
+      validate: fn @scope, candidate, purpose ->
+        send(receiver, {:probe, purpose, candidate})
+        isolation_result(purpose, candidate, opts)
+      end,
+      record: fn scope, original, routes ->
+        send(receiver, {:routed, scope, original, routes})
+        Keyword.get(opts, :record, :ok)
+      end
+    }
+
+    adapters(opts)
+    |> Map.merge(%{
+      load: fn _, _ -> {:ready, state} end,
+      prepare: fn @scope, @base, commits -> isolated_candidate(commits, opts) end,
+      validate: fn @scope, @candidate ->
+        {:isolate, %{snapshot: Keyword.get(opts, :original, @snapshot), outcome: :failed, log_ref: "log-1"}}
+      end,
+      failure_isolation: isolation
+    })
+  end
+
+  defp isolated_candidate([@commit_a, @commit_b], _opts), do: {:ok, @candidate}
+
+  defp isolated_candidate([commit], opts) do
+    if Keyword.has_key?(opts, :preparation) do
+      {:error, :unavailable}
+    else
+      {:ok, %{@candidate | head: commit, changesets: [commit]}}
+    end
+  end
+
+  defp isolation_result(:final, candidate, opts) do
+    case Keyword.get(opts, :final) do
+      :bad -> {:error, :not_available}
+      :invalid_receipt -> {:ok, :bad}
+      _ -> {:ok, %{snapshot: isolated_snapshot(candidate), outcome: :passed, key: "final-check"}}
+    end
+  end
+
+  defp isolation_result(:probe, candidate, opts) do
+    snapshot = isolated_snapshot(candidate)
+
+    case {Keyword.get(opts, :result), candidate.changesets} do
+      {:unknown, _} -> {:error, :not_available}
+      {:failed_snapshot_drift, _} -> {:failed, %{snapshot: @snapshot, outcome: :failed, log_ref: "log-1"}}
+      {:pass_snapshot_drift, _} -> {:ok, %{snapshot: @snapshot, outcome: :passed, key: "drifted"}}
+      {:all_fail, _} -> {:failed, %{snapshot: snapshot, outcome: :failed, log_ref: "log-1"}}
+      {nil, [@commit_b]} -> {:failed, %{snapshot: snapshot, outcome: :failed, log_ref: "log-1"}}
+      _ -> {:ok, %{snapshot: snapshot, outcome: :passed, key: "probe-check"}}
+    end
+  end
+
+  defp isolated_snapshot(candidate), do: Map.merge(@scope, Map.take(candidate, [:base, :head, :tree]))
+
   defp adapters(opts \\ []) do
     receiver = self()
 

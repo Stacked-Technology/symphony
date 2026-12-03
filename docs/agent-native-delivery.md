@@ -100,6 +100,26 @@ Automatic integration grants no authority to publish or deploy other
 branches. Leave production release and rollback behind the consuming
 repository's established controls.
 
+### Run affected checks and isolate a failing batch
+
+You can opt in to managed local validation on the operator runtime. It uses
+the consuming repository's trusted component and suite configuration and
+runs checks on the exact combined Git candidate. Do not accept a partial
+test selection as a passing release receipt: cases outside the configured
+managed validation plan should hold or use the existing operator validation
+path. Run candidate-code tests only in a separately isolated execution
+environment without publisher credentials.
+
+With failure isolation also enabled, a conclusive test failure can trigger
+bounded split checks. The coordinator records which exact changesets failed
+alone or in combination before publishing a freshly validated passing
+subset. The configured failure sink must durably deliver the reference to
+the responsible worker and exclude known failures from subsequent intake;
+an unavailable check is not a failed changeset. Batches with dependencies
+between their members hold rather than testing a change without its required
+prerequisite. This does not automatically resolve Git conflicts or rebase
+stale changes.
+
 ## Verify publication before deployment
 
 ### Prove the GitHub publisher

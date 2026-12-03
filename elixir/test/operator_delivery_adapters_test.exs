@@ -1,7 +1,8 @@
 defmodule SymphonyElixir.OperatorDeliveryAdaptersTest do
   use ExUnit.Case, async: true
 
-  alias SymphonyElixir.OperatorDeliveryAdapters
+  alias SymphonyElixir.DeliveryCycle
+  alias SymphonyElixir.{ExecutionRegistry, OperatorDeliveryAdapters, ValidationLeases, ValidationReceiptStore}
 
   @repo "example/project"
   @target "delivery/integration"
@@ -248,6 +249,318 @@ defmodule SymphonyElixir.OperatorDeliveryAdaptersTest do
     assert invalid == OperatorDeliveryAdapters.build(%{}, @plan)
     assert invalid == OperatorDeliveryAdapters.build(Map.put(@settings, :publication, self()), %{operations: []})
     assert invalid == OperatorDeliveryAdapters.build(Map.merge(@settings, %{publication: self(), identity: nil}), @plan)
+  end
+
+  @tag :tmp_dir
+  test "managed validation executes exact combined and retained candidates on separate purpose leases", %{tmp_dir: root} do
+    fixture = managed_fixture(root)
+    config = managed_config(fixture)
+    callbacks = managed_adapters(config)
+    {:ok, subset_validate} = OperatorDeliveryAdapters.isolation_validator(config)
+
+    assert {:isolate, %{snapshot: failure, outcome: :failed, log_ref: nil}} =
+             callbacks.validate.(@scope, fixture.combined)
+
+    assert failure == exact(fixture.combined)
+    assert_receive {:archived, %{lease: %{id: combined_owner}, outcome: :failed, evidence: evidence}}
+    assert Map.take(fixture.combined, [:head, :tree]) == evidence.candidate
+    assert evidence.exit_code == 1
+    assert @withdrawn == callbacks.validate.(@scope, fixture.combined)
+
+    assert {:failed, %{outcome: :failed, snapshot: failed_subset}} = subset_validate.(@scope, fixture.failed, :probe)
+    assert failed_subset == exact(fixture.failed)
+    assert_receive {:archived, %{outcome: :failed}}
+
+    assert {:ok, %{snapshot: retained, key: probe_key, outcome: :passed}} =
+             subset_validate.(@scope, fixture.retained, :probe)
+
+    assert retained == exact(fixture.retained)
+    assert_receive {:archived, %{lease: %{id: probe_owner}, key: ^probe_key, outcome: :passed}}
+
+    assert {:ok, %{snapshot: ^retained, key: final_key, outcome: :passed}} =
+             subset_validate.(@scope, fixture.retained, :final)
+
+    assert_receive {:archived, %{lease: %{id: final_owner}, key: ^final_key, outcome: :passed}}
+    assert probe_key != final_key
+    assert length(Enum.uniq([combined_owner, probe_owner, final_owner])) == 3
+    assert @withdrawn == subset_validate.(@scope, fixture.retained, :final)
+    assert @withdrawn == subset_validate.(@scope, fixture.retained, :anything_else)
+    refute_received {:archived, _}
+  end
+
+  @tag :tmp_dir
+  test "delivery cycle routes one real test failure and publishes only the freshly validated survivor", %{tmp_dir: root} do
+    fixture = managed_fixture(root)
+    config = managed_config(fixture)
+    original = fixture.combined
+    retained = fixture.retained
+    [good, broken] = original.changesets
+    owner = self()
+    {:ok, validate_subset} = OperatorDeliveryAdapters.isolation_validator(config)
+
+    changes = [
+      %{id: "good", commit: good, paths: ["app/other"], priority: 1, dependencies: []},
+      %{id: "broken", commit: broken, paths: ["app/actual"], priority: 0, dependencies: []}
+    ]
+
+    submissions = [
+      %{changeset: "good", issue_id: "A-1", worker_id: "agent-one"},
+      %{changeset: "broken", issue_id: "A-2", worker_id: "agent-two"}
+    ]
+
+    isolation = %{
+      max_validations: 12,
+      evidence: fn @scope, ^original -> {:ok, submissions, %{}} end,
+      validate: validate_subset,
+      record: fn @scope, ^original, routes ->
+        send(owner, {:recorded, routes})
+        :ok
+      end
+    }
+
+    adapters =
+      config
+      |> managed_adapters()
+      |> Map.merge(%{
+        load: fn @scope, _ -> {:ready, %{base: original.base, eligible: changes, completed: MapSet.new()}} end,
+        claim: fn @scope, intent ->
+          send(owner, {:claimed, intent})
+          :claimed
+        end,
+        publish: fn @scope, %{candidate: ^retained} -> {:accepted, @pull} end,
+        finish: fn @scope, %{candidate: ^retained}, {:accepted, @pull} -> :ok end,
+        failure_isolation: isolation
+      })
+
+    delivery = %{mode: :local_first, scope: @scope, batch_size: 2}
+    assert {:published, @pull} = DeliveryCycle.tick(delivery, adapters)
+    assert_receive {:recorded, [route]}
+    assert route.kind == :fails_alone
+    assert route.submission == Enum.at(submissions, 1)
+    assert route.log_ref == nil
+    assert_receive {:archived, %{outcome: :failed}}
+    assert_receive {:archived, %{outcome: :passed, key: probe_key}}
+    assert_receive {:archived, %{outcome: :failed}}
+    assert_receive {:archived, %{outcome: :passed, key: final_key}}
+    assert_receive {:claimed, %{candidate: ^retained, validation_key: ^final_key}}
+    assert final_key != probe_key
+    refute_received {:claimed, _}
+  end
+
+  @tag :tmp_dir
+  test "managed mode rejects unverified scope, snapshot, broadened policy and unknown outcomes", %{tmp_dir: root} do
+    fixture = managed_fixture(root)
+    config = managed_config(fixture)
+    callbacks = managed_adapters(config)
+    {:ok, job} = fixture.builder.(@scope, fixture.retained)
+
+    assert @withdrawn == callbacks.validate.(%{@scope | target: "wrong"}, fixture.retained)
+    assert @withdrawn == callbacks.validate.(@scope, %{fixture.retained | tree: "bad"})
+
+    for replacement <- [
+          fn _, _ -> :error end,
+          fn _, _ -> throw(:unverified) end,
+          fn _, _ -> {:ok, put_in(job.candidate.tree, @tree)} end,
+          fn _, _ -> {:ok, put_in(job.validation_input.inputs, :forged)} end,
+          fn _, _ -> {:ok, %{job | changed_paths: [".github/workflows/check.yml"]}} end
+        ] do
+      callbacks = config |> put_in([:managed_validation, :job], replacement) |> managed_adapters()
+      assert @withdrawn == callbacks.validate.(@scope, fixture.retained)
+    end
+
+    extra = %{components: ["app"], kind: :security}
+    broader = put_in(config, [:managed_validation, :settings, :suites, "security"], extra)
+    assert @withdrawn == managed_adapters(broader).validate.(@scope, fixture.retained)
+    untrusted_archive = put_in(config, [:managed_validation, :settings, :archive], fn _ -> :error end)
+    assert @withdrawn == managed_adapters(untrusted_archive).validate.(@scope, fixture.retained)
+    refute_received {:archived, _}
+
+    invalid = {:error, :invalid_delivery_adapter_settings}
+    assert invalid == OperatorDeliveryAdapters.isolation_validator(@settings)
+    invalid_config = put_in(config, [:managed_validation, :settings], %{})
+    assert invalid == OperatorDeliveryAdapters.isolation_validator(invalid_config)
+
+    for bad <- [
+          Map.put(config, :managed_validation, nil),
+          put_in(config, [:managed_validation, :job], false),
+          %{config | checkout: fixture.checkout},
+          %{config | checkout: Path.dirname(fixture.checkout)},
+          %{config | checkout: Path.join(fixture.checkout, "inside")}
+        ] do
+      assert invalid == OperatorDeliveryAdapters.build(bad, @plan)
+    end
+  end
+
+  defp managed_adapters(config) do
+    plan = %{operations: List.delete(@operations, "delivery_validate")}
+    {:ok, callbacks} = OperatorDeliveryAdapters.build(config, plan, fn _, _, _ -> flunk("external launcher invoked") end)
+    callbacks
+  end
+
+  defp managed_config(fixture) do
+    Map.merge(@settings, %{
+      checkout: fixture.repo,
+      publication: self(),
+      managed_validation: %{settings: fixture.settings, job: fixture.builder}
+    })
+  end
+
+  defp exact(candidate), do: Map.merge(@scope, Map.take(candidate, [:base, :head, :tree]))
+
+  defp managed_fixture(root) do
+    repo = Path.join(root, "source")
+    checkout = Path.join(root, "validation")
+    ledger_dir = Path.join(root, "ledger")
+    File.mkdir!(repo)
+    File.mkdir!(ledger_dir)
+    File.chmod!(ledger_dir, 0o700)
+    git(repo, ~w(init -q))
+    git(repo, ~w(config user.email symphony@example.com))
+    git(repo, ["config", "user.name", "Symphony"])
+    File.mkdir!(Path.join(repo, "app"))
+    File.write!(Path.join(repo, "app/actual"), "pass")
+    File.write!(Path.join(repo, "app/expect"), "pass")
+    git(repo, ~w(add app))
+    git(repo, ~w(commit -qm base))
+    base = git(repo, ~w(rev-parse HEAD))
+
+    File.write!(Path.join(repo, "app/other"), "independent")
+    git(repo, ~w(add app))
+    git(repo, ~w(commit -qm independent))
+    retained_change = git(repo, ~w(rev-parse HEAD))
+    git(repo, ["checkout", "-q", "--detach", base])
+    File.write!(Path.join(repo, "app/actual"), "fail")
+    git(repo, ~w(commit -qam failing))
+    failed_change = git(repo, ~w(rev-parse HEAD))
+    a = adapters(fn _, _ -> flunk() end, %{checkout: repo})
+    {:ok, combined} = a.prepare.(@scope, base, [retained_change, failed_change])
+    {:ok, retained} = a.prepare.(@scope, base, [retained_change])
+    {:ok, failed} = a.prepare.(@scope, base, [failed_change])
+    git(repo, ["worktree", "add", "--detach", checkout, base])
+    File.chmod!(checkout, 0o700)
+    {settings, placement} = managed_settings(root, ledger_dir, checkout)
+    builder = managed_builder(repo, checkout, placement)
+
+    %{
+      settings: settings,
+      builder: builder,
+      repo: repo,
+      checkout: checkout,
+      combined: combined,
+      retained: retained,
+      failed: failed
+    }
+  end
+
+  defp managed_settings(root, ledger_dir, checkout) do
+    verifier = fn
+      %{proof: "trusted:" <> key, key: key} -> :ok
+      _ -> {:error, :invalid}
+    end
+
+    owner = self()
+    {:ok, store} = ValidationReceiptStore.open(ledger_dir, verifier)
+    ledger = start_supervised!({ValidationLeases, {Path.join(ledger_dir, "validation.dets"), verifier}})
+    placement = %{architecture: "arm64", isolation_pool: "isolated", slots: 1}
+
+    settings = %{
+      registry: managed_registry(placement),
+      validation_leases: ledger,
+      receipt_store: store,
+      worker_id: "local",
+      launch: %{
+        checkout: checkout,
+        owner_uid: File.stat!(checkout).uid,
+        commands: %{"check" => {comparison_tool(root), ["app/actual", "app/expect"]}},
+        snapshot: &local_snapshot/1,
+        timeout_ms: 2_000,
+        log_bytes: 512
+      },
+      archive: fn evidence ->
+        send(owner, {:archived, evidence})
+        if evidence.outcome == :passed, do: {:ok, %{}, "trusted:" <> evidence.key}, else: {:ok, :terminal}
+      end,
+      components: %{"app" => %{paths: ["app"], depends_on: []}},
+      suites: %{"check" => %{components: ["app"], kind: :deterministic}},
+      global_paths: []
+    }
+
+    {settings, placement}
+  end
+
+  defp managed_registry(placement) do
+    state = start_supervised!({Agent, fn -> {0, %{}} end})
+    worker = Map.merge(Map.delete(placement, :slots), %{id: "local", tier: :local, free_slots: 1, cost_score: 0, queue_depth: 0})
+
+    opts = %{
+      workers: [%{placement: worker, adapter: :local_validation}],
+      clock: fn -> 100 end,
+      stale_after_ms: 20,
+      load: fn ->
+        {revision, entries} = Agent.get(state, & &1)
+        {:ok, revision, entries}
+      end,
+      compare_and_swap: fn revision, entries ->
+        Agent.get_and_update(state, fn
+          {^revision, _} -> {:ok, {revision + 1, entries}}
+          existing -> {:unknown, existing}
+        end)
+      end
+    }
+
+    pid = start_supervised!({ExecutionRegistry, opts})
+    :ok = ExecutionRegistry.heartbeat(pid, "local", :local_validation, 100, 1, 0)
+    pid
+  end
+
+  defp comparison_tool(root) do
+    executable = System.find_executable("cmp")
+
+    case :os.type() do
+      {:unix, :darwin} ->
+        executable
+
+      _ ->
+        copy = Path.join(root, "trusted-cmp")
+        File.cp!(executable, copy)
+        File.chmod!(copy, 0o700)
+        copy
+    end
+  end
+
+  defp local_snapshot(checkout) do
+    head = git(checkout, ~w(rev-parse HEAD))
+    tree = git(checkout, ["rev-parse", "HEAD^{tree}"])
+    clean = git(checkout, ~w(status --porcelain --untracked-files=no)) == ""
+    {:ok, %{head: head, tree: tree, tracked_clean: clean}}
+  end
+
+  defp managed_builder(repo, checkout, placement) do
+    digest = String.duplicate("f", 64)
+
+    fn @scope, candidate ->
+      git(checkout, ["checkout", "-q", "--detach", candidate.head])
+      paths = git(repo, ["diff", "--name-only", "--no-renames", candidate.base, candidate.head])
+      paths = String.split(paths, "
+", trim: true)
+
+      {:ok,
+       %{
+         owner: "unit-" <> candidate.head,
+         candidate: Map.take(candidate, [:head, :tree]),
+         changed_paths: paths,
+         suite: "check",
+         placement: placement,
+         validation_input: %{
+           architecture: placement.architecture,
+           inputs: %{"tracked-inputs" => digest},
+           mode: :deterministic,
+           toolchain: digest,
+           environment: digest,
+           policy: digest
+         }
+       }}
+    end
   end
 
   defp adapters(respond, overrides \\ %{}) do

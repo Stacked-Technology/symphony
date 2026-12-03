@@ -77,6 +77,40 @@ defmodule SymphonyElixir.OperatorDeliveryRuntimeTest do
     assert is_pid(:global.whereis_name({DeliveryLoop, @repo, @target}))
   end
 
+  test "supervisor binds managed validation rather than accepting a worker-supplied subset validator", %{tmp_dir: dir} do
+    isolation = %{
+      max_validations: 8,
+      evidence: fn _, _ -> flunk("no failed candidate") end,
+      record: fn _, _, _ -> flunk("no failed candidate") end
+    }
+
+    config =
+      setup_config(dir, fn
+        "progress_next", args -> response(args, %{"status" => "idle"})
+        "delivery_load", args -> response(Map.delete(args, "limit"), %{"status" => "ready", "base" => @base, "eligible" => [], "completed" => []})
+      end)
+      |> Map.put(:failure_isolation, isolation)
+
+    assert {:error, :invalid_operator_delivery_configuration} == OperatorDeliveryRuntime.child_specs(config, [])
+
+    config =
+      put_in(config, [:settings, :managed_validation], %{
+        settings: %{launch: %{checkout: Path.join(dir, "isolated")}, components: %{}, suites: %{}, global_paths: []},
+        job: fn _, _ -> {:error, :unverified} end
+      })
+
+    injected = put_in(config, [:failure_isolation, :validate], fn _, _, _ -> flunk("must not accept an injected validator") end)
+    assert {:error, :invalid_operator_delivery_configuration} == OperatorDeliveryRuntime.child_specs(injected, [])
+    assert {:ok, [_]} = OperatorDeliveryRuntime.child_specs(config, [])
+    start_supervised!({OperatorDeliveryRuntime, config})
+    loop = :global.whereis_name({DeliveryLoop, @repo, @target})
+    state = :sys.get_state(loop)
+    bound = state.adapters.failure_isolation
+    assert Map.delete(bound, :validate) == isolation
+    assert is_function(bound.validate, 3)
+    assert bound.validate.(%{repository: @repo, target: @target}, %{}, :probe) == {:error, :unverified}
+  end
+
   test "unknown or forged pending state holds and cannot start new inventory", %{tmp_dir: dir} do
     owner = self()
 
