@@ -1,0 +1,101 @@
+defmodule SymphonyElixir.ValidationReceiptStoreTest do
+  use ExUnit.Case, async: true
+
+  alias SymphonyElixir.{ValidationReceiptStore, ValidationReuse}
+
+  @moduletag :tmp_dir
+
+  setup %{tmp_dir: tmp} do
+    root = Path.join(tmp, "receipts")
+    File.mkdir!(root)
+    File.chmod!(root, 0o700)
+
+    input = %{
+      mode: :deterministic,
+      inputs: %{"lock" => ValidationReuse.digest("dependencies")},
+      toolchain: ValidationReuse.digest("toolchain"),
+      environment: ValidationReuse.digest("environment"),
+      architecture: "arm64",
+      policy: ValidationReuse.digest("trusted coordinator")
+    }
+
+    observed = %{"bundle" => ValidationReuse.digest("build bytes")}
+    {:ok, key} = ValidationReuse.key(input)
+    receipt = %{key: key, outcome: :passed, artifacts: observed, proof: <<0, 255>>}
+
+    verify = fn
+      %{proof: proof} when proof in [<<0, 255>>, <<1>>] -> :ok
+      _ -> {:error, :untrusted}
+    end
+
+    {:ok, store} = ValidationReceiptStore.open(root, verify)
+    %{root: root, path: Path.join(root, key <> ".json"), input: input, observed: observed, receipt: receipt, store: store, verify: verify}
+  end
+
+  test "one exact immutable record survives reopening; other writers reconcile", ctx do
+    %{root: root, store: store, input: input, observed: observed, receipt: receipt, verify: verify} = ctx
+    assert :miss = ValidationReceiptStore.fetch(store, input, observed)
+
+    results =
+      1..8
+      |> Task.async_stream(fn _ -> ValidationReceiptStore.put(store, input, observed, receipt) end)
+      |> Enum.frequencies()
+
+    assert %{{:ok, {:ok, :existing}} => 7, {:ok, {:ok, :stored}} => 1} == results
+    assert {:ok, reopened} = ValidationReceiptStore.open(root, verify)
+    assert {:ok, ^receipt} = ValidationReceiptStore.fetch(reopened, input, observed)
+    assert {:error, :receipt_conflict} = ValidationReceiptStore.put(reopened, input, observed, %{receipt | proof: <<1>>})
+    assert {:ok, ^receipt} = ValidationReceiptStore.fetch(reopened, input, observed)
+    assert [Path.basename(ctx.path)] == File.ls!(root)
+  end
+
+  test "does not reuse an uncacheable input, unauthenticated receipt or wrong artifacts", ctx do
+    %{root: root, store: store, input: input, observed: observed, receipt: receipt} = ctx
+    nondeterministic = %{input | mode: :live}
+    assert :miss = ValidationReceiptStore.put(store, nondeterministic, observed, receipt)
+    assert :miss = ValidationReceiptStore.fetch(store, nondeterministic, observed)
+    assert {:error, :receipt_mismatch} = ValidationReceiptStore.put(store, input, observed, %{receipt | proof: <<3>>})
+    assert {:error, :invalid_receipt} = ValidationReceiptStore.put(store, input, observed, %{receipt | proof: :not_a_binary})
+    assert {:error, :receipt_mismatch} = ValidationReceiptStore.put(store, input, %{}, receipt)
+    assert [] = File.ls!(root)
+    assert {:ok, :stored} = ValidationReceiptStore.put(store, input, observed, receipt)
+    assert {:error, :receipt_mismatch} = ValidationReceiptStore.fetch(store, input, %{})
+    changed = %{input | architecture: "amd64"}
+    assert :miss = ValidationReceiptStore.fetch(store, changed, observed)
+    assert {:ok, revoked} = ValidationReceiptStore.open(root, fn _ -> {:error, :revoked} end)
+    assert {:error, :receipt_mismatch} = ValidationReceiptStore.fetch(revoked, input, observed)
+  end
+
+  test "fails closed on corrupt encoding or a valid encoding with mismatched identity", ctx do
+    %{store: store, input: input, observed: observed, receipt: receipt, path: path} = ctx
+
+    for bytes <- ["{", "[1,\"key\",{},\"!\" ]", "[1,\"key\",{},123]", :erlang.term_to_binary(:passed)] do
+      File.write!(path, bytes)
+      assert {:error, :invalid_receipt} = ValidationReceiptStore.fetch(store, input, observed)
+      assert {:error, :invalid_receipt} = ValidationReceiptStore.put(store, input, observed, receipt)
+      assert File.read!(path) == bytes
+    end
+
+    File.write!(path, Jason.encode!([1, "another key", observed, Base.encode64(receipt.proof)]))
+    assert {:error, :receipt_mismatch} = ValidationReceiptStore.fetch(store, input, observed)
+  end
+
+  test "does not follow a symlink at the receipt or root and rechecks directory permissions", ctx do
+    %{root: root, store: store, input: input, observed: observed, receipt: receipt, path: path, verify: verify} = ctx
+    tmp = ctx.tmp_dir
+    other = Path.join(tmp, "outside")
+    File.write!(other, "outside")
+    File.ln_s!(other, path)
+    assert {:error, :invalid_receipt} = ValidationReceiptStore.fetch(store, input, observed)
+    assert {:error, :invalid_receipt} = ValidationReceiptStore.put(store, input, observed, receipt)
+    assert File.read!(other) == "outside"
+
+    alias_root = Path.join(tmp, "alias")
+    File.ln_s!(root, alias_root)
+    assert {:error, :invalid_store} = ValidationReceiptStore.open(alias_root, verify)
+    assert {:error, :invalid_store} = ValidationReceiptStore.open(root, nil)
+    File.chmod!(root, 0o770)
+    assert {:error, :invalid_store} = ValidationReceiptStore.fetch(store, input, observed)
+    assert {:error, :invalid_store} = ValidationReceiptStore.put(store, input, observed, receipt)
+  end
+end
