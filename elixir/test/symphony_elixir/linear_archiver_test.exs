@@ -1,0 +1,239 @@
+defmodule SymphonyElixir.LinearArchiverTest do
+  use SymphonyElixir.TestSupport
+  alias SymphonyElixir.Config.Schema
+  alias SymphonyElixir.Linear.Archiver
+
+  @now ~U[2026-12-03 12:00:00Z]
+  @cutoff "2026-11-30T12:00:00Z"
+  @tracker %{kind: "linear", archive_after_minutes: 4320, endpoint: "https://api.linear.app/graphql", project_slug: "example", api_key: "read"}
+
+  test "archive policy defaults off and validates the delay" do
+    assert {:ok, cfg} = Schema.parse(%{tracker: %{kind: "linear"}})
+    assert cfg.tracker.archive_after_minutes == nil
+    assert {:ok, cfg} = Schema.parse(%{tracker: %{kind: "linear", archive_after_minutes: 4320}})
+    assert cfg.tracker.archive_after_minutes == 4320
+    assert {:error, _} = Schema.parse(%{tracker: %{kind: "linear", archive_after_minutes: 0}})
+    assert {:error, _} = Schema.parse(%{tracker: %{kind: "linear", archive_after_minutes: -1}})
+  end
+
+  test "off and other trackers never request anything" do
+    request = fn _, _, _ -> flunk("unexpected request") end
+    assert :ok = Archiver.sweep(%{@tracker | archive_after_minutes: nil}, nil, @now, request)
+    assert :ok = Archiver.sweep(%{@tracker | kind: "github"}, nil, @now, request)
+    assert {:error, :unsupported_scope} = Archiver.sweep(%{@tracker | endpoint: "https://other.example/graphql"}, "write", @now, request)
+  end
+
+  test "paginates and archives only exact terminal leaves old enough, using the coordinator token" do
+    good = issue("done")
+
+    cases = %{
+      "done" => good,
+      "cancel" => issue("cancel", "canceled"),
+      "open" => put_in(issue("open"), ["state", "type"], "started"),
+      "duplicate" => put_in(issue("duplicate"), ["state", "type"], "duplicate"),
+      "reopened" => put_in(issue("reopened"), ["history", "nodes"], [%{"toStateId" => "s", "createdAt" => "2026-12-03T10:00:00Z"}]),
+      "parent" => put_in(issue("parent"), ["children", "nodes"], [%{"id" => "any-child"}]),
+      "moved" => put_in(issue("moved"), ["project", "slugId"], "other"),
+      "archived" => put_in(issue("archived"), ["archivedAt"], @cutoff),
+      "unknown" => put_in(issue("unknown"), ["history"], %{"nodes" => [], "pageInfo" => %{"hasNextPage" => true}}),
+      "missing" => Map.delete(issue("missing"), "completedAt")
+    }
+
+    request = fn q, vars, tracker ->
+      assert tracker.api_key == "write"
+
+      cond do
+        q =~ "ArchiveCandidates" ->
+          assert vars.cutoff == @cutoff
+          assert vars.project == "example"
+
+          case vars.after do
+            nil -> page(["done", "open", "duplicate", "reopened"], "next")
+            "next" -> page(["cancel", "parent", "moved", "archived", "unknown", "missing", "done"], nil)
+          end
+
+        q =~ "ArchiveCheck" ->
+          {:ok, %{"data" => %{"issue" => Map.fetch!(cases, vars.id)}}}
+
+        q =~ "ArchiveTerminal" ->
+          assert q =~ "trash: false"
+          send(self(), {:archived, vars.id})
+          {:ok, %{"data" => %{"issueArchive" => %{"success" => true, "entity" => %{"id" => vars.id, "archivedAt" => DateTime.to_iso8601(@now)}}}}}
+      end
+    end
+
+    assert :ok = Archiver.sweep(@tracker, "write", @now, request)
+    assert_received {:archived, "done"}
+    assert_received {:archived, "cancel"}
+    refute_received {:archived, _}
+  end
+
+  test "GraphQL errors stop the sweep before mutation" do
+    req = fn _, _, _ -> {:ok, %{"errors" => [%{"message" => "read failed"}]}} end
+    assert {:error, :list_failed} = Archiver.sweep(@tracker, nil, @now, req)
+  end
+
+  test "worker status does not expose its archive credential" do
+    assert %{state: :redacted, message: :sweep} = Archiver.format_status(%{state: "secret", message: :sweep})
+  end
+
+  test "runtime sweep reads hot workflow settings and uses the real client transport" do
+    path = Workflow.workflow_file_path()
+    File.write!(path, File.read!(path) |> String.replace("tracker:", "tracker:\n  archive_after_minutes: 4320", global: false))
+    assert :ok = WorkflowStore.force_reload()
+    defaults = Req.default_options()
+    on_exit(fn -> Req.default_options(defaults) end)
+    owner = self()
+
+    for {body, expected} <- [
+          {%{"data" => %{"issues" => %{"nodes" => [], "pageInfo" => %{"hasNextPage" => false}}}}, ""},
+          {%{"errors" => [%{"message" => "no access"}]}, "could not be verified"}
+        ] do
+      Req.default_options(
+        plug: fn conn ->
+          send(owner, {:transport, conn.host, Plug.Conn.get_req_header(conn, "authorization")})
+          conn |> Plug.Conn.put_resp_content_type("application/json") |> Plug.Conn.send_resp(200, Jason.encode!(body))
+        end
+      )
+
+      log = capture_log(fn -> assert {:noreply, "write"} = Archiver.handle_info(:sweep, "write") end)
+      assert log =~ expected
+      assert_received {:transport, "api.linear.app", ["write"]}
+    end
+  end
+
+  test "missing authorization, malformed pagination, and repeated cursors fail closed" do
+    assert {:error, :missing_token} =
+             Archiver.sweep(%{@tracker | api_key: nil}, nil, @now, fn _, _, _ -> flunk("unexpected request") end)
+
+    for cursor <- ["", "repeated"] do
+      request = fn q, _, _ ->
+        assert q =~ "ArchiveCandidates"
+        {:ok, %{"data" => %{"issues" => %{"nodes" => [nil], "pageInfo" => %{"hasNextPage" => true, "endCursor" => cursor}}}}}
+      end
+
+      assert {:error, :invalid_cursor} = Archiver.sweep(@tracker, nil, @now, request)
+    end
+  end
+
+  test "inconsistent state history and invalid timestamps are not archived" do
+    old_transition = %{"toStateId" => "other", "createdAt" => @cutoff}
+
+    cases = %{
+      "bad-date" => put_in(issue("bad-date"), ["completedAt"], "not a date"),
+      "bad-state" => put_in(issue("bad-state"), ["history", "nodes"], [old_transition]),
+      "born-terminal" => put_in(issue("born-terminal"), ["history", "nodes"], [])
+    }
+
+    request = fn q, vars, _ ->
+      cond do
+        q =~ "ArchiveCandidates" ->
+          page(Map.keys(cases), nil)
+
+        q =~ "ArchiveCheck" ->
+          {:ok, %{"data" => %{"issue" => Map.fetch!(cases, vars.id)}}}
+
+        q =~ "ArchiveTerminal" ->
+          assert vars.id == "born-terminal"
+          archive_reply(%{"id" => vars.id, "archivedAt" => @cutoff})
+      end
+    end
+
+    assert :ok = Archiver.sweep(@tracker, nil, @now, request)
+  end
+
+  test "bounds batch size and checks archive response identity" do
+    ids = Enum.map(1..30, &Integer.to_string/1)
+
+    request = fn q, vars, _ ->
+      cond do
+        q =~ "ArchiveCandidates" ->
+          page(ids, nil)
+
+        q =~ "ArchiveCheck" ->
+          {:ok, %{"data" => %{"issue" => issue(vars.id)}}}
+
+        q =~ "ArchiveTerminal" ->
+          send(self(), :archived)
+          archive_reply(%{"id" => vars.id, "archivedAt" => @cutoff})
+      end
+    end
+
+    assert :ok = Archiver.sweep(@tracker, nil, @now, request)
+    for _ <- 1..25, do: assert_received(:archived)
+    refute_received :archived
+  end
+
+  test "re-reads an empty mutation entity, rejects a mismatched or failed mutation" do
+    for {reply, reread, expected} <- [
+          {archive_reply(nil), @cutoff, :ok},
+          {archive_reply(nil), nil, {:error, :archive_not_verified}},
+          {archive_reply(%{"id" => "other", "archivedAt" => @cutoff}), nil, {:error, :archive_not_verified}},
+          {{:ok, %{"errors" => [%{"message" => "forbidden"}]}}, nil, {:error, :archive_failed}}
+        ] do
+      request = fn q, _, _ ->
+        cond do
+          q =~ "ArchiveCandidates" ->
+            page(["x"], nil)
+
+          q =~ "ArchiveTerminal" ->
+            send(self(), :attempted)
+            reply
+
+          q =~ "ArchiveCheck" ->
+            archived =
+              receive do
+                :attempted -> reread
+              after
+                0 -> nil
+              end
+
+            {:ok, %{"data" => %{"issue" => put_in(issue("x"), ["archivedAt"], archived)}}}
+        end
+      end
+
+      assert expected == Archiver.sweep(@tracker, nil, @now, request)
+
+      receive do
+        :attempted -> :ok
+      after
+        0 -> :ok
+      end
+    end
+  end
+
+  test "an unavailable final issue read prevents any archive" do
+    request = fn q, _, _ ->
+      if q =~ "ArchiveCandidates", do: page(["x"], nil), else: {:error, :unavailable}
+    end
+
+    assert {:error, :check_failed} = Archiver.sweep(@tracker, nil, @now, request)
+  end
+
+  defp archive_reply(entity), do: {:ok, %{"data" => %{"issueArchive" => %{"success" => true, "entity" => entity}}}}
+
+  defp issue(id, type \\ "completed") do
+    %{
+      "id" => id,
+      "project" => %{"slugId" => "example"},
+      "archivedAt" => nil,
+      "completedAt" => @cutoff,
+      "canceledAt" => @cutoff,
+      "state" => %{"id" => "s", "type" => type},
+      "children" => %{"nodes" => []},
+      "history" => %{"nodes" => [%{"fromStateId" => "p", "toStateId" => "s", "createdAt" => @cutoff}], "pageInfo" => %{"hasNextPage" => false}}
+    }
+  end
+
+  defp page(ids, cursor) do
+    {:ok,
+     %{
+       "data" => %{
+         "issues" => %{
+           "nodes" => Enum.map(ids, &%{"id" => &1}),
+           "pageInfo" => %{"hasNextPage" => cursor != nil, "endCursor" => cursor}
+         }
+       }
+     }}
+  end
+end
