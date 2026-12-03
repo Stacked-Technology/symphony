@@ -22,6 +22,47 @@ the updated base before publishing. Start with deterministic Git operations and
 a local test command. Do not require a cache, speculative scheduling, multiple
 hosts, a new service, or an automatic production deploy to prove the flow.
 
+### Prove the GitHub publisher
+
+1. Run the synthetic publisher and coordinator tests before activation.
+
+   ```sh
+   cd elixir
+   mix test test/release_coordinator_test.exs test/github_release_publisher_test.exs
+   ```
+
+2. In a public synthetic fixture, use a separate repository-scoped publishing
+   identity with Pull requests write and read access to source. The identity
+   has no branch protection bypass. Keep the transport and its authentication
+   in the trusted runtime and out of `WORKFLOW.md`, workers, and public proof
+   records. Keep the production checks and review model represented by normal
+   required checks and reviews on the fixture target.
+3. Have the trusted candidate integrator prepare a protected same-repository
+   ref at `<candidate_namespace>/<full head SHA>` with the validated commit,
+   and keep that ref immutable through review. If admission validated a PR,
+   use a separate release ref at the same commit. Supply a guard that prevents
+   every writer from moving the base and candidate refs during acceptance,
+   including any in-flight request after a timeout. GitHub PR creation takes
+   refs and offers no expected-SHA precondition. A controlled fixture can use
+   an operator-managed freeze enforced for all writers. A failed or uncertain
+   freeze holds publication. Keep the single owner's durable journal across
+   retries and restarts.
+4. Request publication with the exact trusted receipt. Record the fixture PR,
+   actor ID, application commit, target, base, head, tree, and the result of
+   normal checks and review. Repeat with the same snapshot and verify the
+   original PR is returned with no second POST. Simulate a lost response and
+   verify reconciliation across restart. With stale base, stale head, and
+   mismatched evidence, verify zero POSTs. A previously claimed attempt with
+   no visible PR stays on hold for investigation. Preserve its journal entry.
+5. After the real fixture proof and normal review, hand the cutover owner the
+   exact approved release ref, commit, tree, validation evidence, and macOS
+   artifact digest alongside the previous known-good release and digest. The
+   owner records the current runtime and rollback configuration, stops the old
+   runtime before starting its replacement, and checks that exactly one runtime
+   is healthy. If verification fails, the owner stops the replacement and
+   restores the prior runtime and configuration, then verifies the single
+   restored runtime. The fixture proof ends at handoff.
+
 ## Optional local worker submission
 
 To connect a local worker to an operator-owned changeset intake, add the

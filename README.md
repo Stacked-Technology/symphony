@@ -21,9 +21,10 @@ an exact combined candidate, and publishing one trusted release PR.
 The first opt-in batch entry point has been tested in a
 [synthetic release PR](https://github.com/Stacked-Technology/symphony-delivery-fixture/pull/1).
 It is not wired into the default worker lifecycle or production deployment.
-Admission, local-first scheduling, and broader release automation are planned. See the
-[architecture and roadmap](docs/agent-native-delivery.md) for the first experiment,
-trust boundaries, and upstream synchronization policy.
+The opt-in release coordinator also has a GitHub publisher for an exact validated
+snapshot. It requires a trusted transport, scoped publishing identity, and a ref
+guard. See the [architecture and roadmap](docs/agent-native-delivery.md) for the
+trust boundaries and the publisher proof procedure.
 
 ## Running Symphony
 
