@@ -91,7 +91,9 @@ defmodule SymphonyElixir.LocalValidationWorker do
   defp execute_isolated(plan, candidate, command) do
     tag = make_ref()
     owner = self()
-    {pid, monitor} = spawn_monitor(fn -> run_isolated(plan, candidate, command, owner, tag) end)
+
+    {pid, monitor} =
+      spawn_monitor(fn -> exit({tag, run_isolated(plan, candidate, command, owner, tag)}) end)
 
     receive do
       {^tag, :terminal_failure, evidence} -> await_capture(pid, monitor, tag, evidence)
@@ -105,20 +107,17 @@ defmodule SymphonyElixir.LocalValidationWorker do
   end
 
   defp run_isolated(plan, candidate, command, owner, tag) do
-    result =
-      case validate(plan, candidate, command) do
-        {:failed, evidence, chunks} when is_list(chunks) ->
-          send(owner, {tag, :terminal_failure, evidence})
-          {:failed, ValidationLogEvidence.capture(plan.capture, evidence, chunks)}
+    case validate(plan, candidate, command) do
+      {:failed, evidence, chunks} when is_list(chunks) ->
+        send(owner, {tag, :terminal_failure, evidence})
+        {:failed, ValidationLogEvidence.capture(plan.capture, evidence, chunks)}
 
-        {:failed, evidence, nil} ->
-          {:failed, evidence}
+      {:failed, evidence, nil} ->
+        {:failed, evidence}
 
-        result ->
-          result
-      end
-
-    exit({tag, result})
+      result ->
+        result
+    end
   end
 
   defp await_capture(pid, monitor, tag, fallback) do

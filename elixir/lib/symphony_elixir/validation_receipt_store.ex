@@ -20,7 +20,7 @@ defmodule SymphonyElixir.ValidationReceiptStore do
 
   @max_artifact_bytes 64 * 1024 * 1024
 
-  @opaque t :: %__MODULE__{root: String.t(), verifier: ValidationReuse.verifier()}
+  @type t :: %__MODULE__{root: String.t(), verifier: ValidationReuse.verifier()}
 
   @enforce_keys [:root, :verifier]
   defstruct [:root, :verifier]
