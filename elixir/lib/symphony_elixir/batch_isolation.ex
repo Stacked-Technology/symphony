@@ -9,17 +9,23 @@ defmodule SymphonyElixir.BatchIsolation do
 
   Validation receives the full ordered list for each attempt against the same
   base. Keep the base and validation policy fixed for the duration of a run.
+  Only use `{:error, reason}` for a conclusive candidate failure; use
+  `{:unavailable, reason}` for infrastructure failures or inconclusive checks.
   """
 
   @type changeset :: term()
-  @type validator :: ([changeset()] -> :ok | {:error, term()})
+  @type validator :: ([changeset()] -> :ok | {:error, term()} | {:unavailable, term()})
   @type exclusion :: {changeset(), {:fails_alone, term()} | {:interaction, [changeset()], term()}}
   @type result :: %{changesets: [changeset()], excluded: [exclusion()], validations: pos_integer()}
   @type failure ::
           :invalid_request
           | {:budget_exhausted, non_neg_integer()}
           | {:no_passing_changesets, [exclusion()], pos_integer()}
+          | {:validation_unavailable, term(), pos_integer()}
+          | {:invalid_validation_result, pos_integer()}
           | {:final_validation_failed, term(), pos_integer()}
+
+  defguardp valid_budget(budget) when is_integer(budget) and budget > 0
 
   @doc """
   Return the retained changes and exclusions in input order after a fresh check
@@ -29,7 +35,8 @@ defmodule SymphonyElixir.BatchIsolation do
   no candidate.
   """
   @spec run([changeset()], validator(), pos_integer()) :: {:ok, result()} | {:error, failure()}
-  def run(changesets, validate, max_validations) when length(changesets) > 0 and is_function(validate, 1) and is_integer(max_validations) and max_validations > 0 do
+  def run([_ | _] = changesets, validate, max_validations)
+      when is_integer(length(changesets)) and is_function(validate, 1) and valid_budget(max_validations) do
     state = %{accepted: [], excluded: [], validate: validate, validations: 0, max_validations: max_validations}
 
     with true <- Enum.uniq(changesets) == changesets,
@@ -87,8 +94,12 @@ defmodule SymphonyElixir.BatchIsolation do
   defp finalize(state) do
     with {:ok, verdict, state} <- check(state.accepted, state) do
       case verdict do
-        :ok -> {:ok, %{changesets: state.accepted, excluded: Enum.reverse(state.excluded), validations: state.validations}}
-        {:error, reason} -> {:error, {:final_validation_failed, reason, state.validations}}
+        :ok ->
+          result = %{changesets: state.accepted, excluded: Enum.reverse(state.excluded), validations: state.validations}
+          {:ok, result}
+
+        {:error, reason} ->
+          {:error, {:final_validation_failed, reason, state.validations}}
       end
     end
   end
@@ -96,6 +107,14 @@ defmodule SymphonyElixir.BatchIsolation do
   defp check(_candidate, %{validations: limit, max_validations: limit}), do: {:error, {:budget_exhausted, limit}}
 
   defp check(candidate, state) do
-    {:ok, state.validate.(candidate), %{state | validations: state.validations + 1}}
+    validations = state.validations + 1
+    next = %{state | validations: validations}
+
+    case state.validate.(candidate) do
+      :ok -> {:ok, :ok, next}
+      {:error, _reason} = verdict -> {:ok, verdict, next}
+      {:unavailable, reason} -> {:error, {:validation_unavailable, reason, validations}}
+      _ -> {:error, {:invalid_validation_result, validations}}
+    end
   end
 end

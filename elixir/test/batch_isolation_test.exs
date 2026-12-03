@@ -26,7 +26,10 @@ defmodule SymphonyElixir.BatchIsolationTest do
   end
 
   test "isolates a pair-only failure across halves by deferring the later change" do
-    validate = recording(fn changesets -> if :a in changesets and :c in changesets, do: {:error, :incompatible}, else: :ok end)
+    validate =
+      recording(fn changesets ->
+        if :a in changesets and :c in changesets, do: {:error, :incompatible}, else: :ok
+      end)
 
     assert BatchIsolation.run([:a, :b, :c, :d], validate, 7) ==
              {:ok, %{changesets: [:a, :b, :d], excluded: [c: {:interaction, [:a, :b], :incompatible}], validations: 7}}
@@ -82,6 +85,26 @@ defmodule SymphonyElixir.BatchIsolationTest do
     assert BatchIsolation.run([:a], validate, 0) == {:error, :invalid_request}
     assert BatchIsolation.run([:a], :not_a_validator, 2) == {:error, :invalid_request}
     assert_attempts([])
+  end
+
+  test "stops on inconclusive checks instead of blaming a changeset" do
+    validate =
+      recording(fn
+        [:a, :b] -> {:error, :candidate_failure}
+        [:a] -> {:unavailable, :runner_offline}
+      end)
+
+    assert BatchIsolation.run([:a, :b], validate, 8) ==
+             {:error, {:validation_unavailable, :runner_offline, 2}}
+
+    assert_attempts([[:a, :b], [:a]])
+  end
+
+  test "rejects an unknown validator response without attempting release" do
+    validate = recording(fn _ -> :unknown end)
+
+    assert BatchIsolation.run([:a], validate, 2) == {:error, {:invalid_validation_result, 1}}
+    assert_attempts([[:a]])
   end
 
   defp recording(validate) do
