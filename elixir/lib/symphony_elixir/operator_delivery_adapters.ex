@@ -1,0 +1,411 @@
+defmodule SymphonyElixir.OperatorDeliveryAdapters do
+  @moduledoc """
+  Trusted local callback binding for DeliveryCycle.
+
+  The configured operator-owned checkout holds the Git objects. Publication
+  calls the real immutable-ref/draft adapter only after the durable claim.
+  Reconciliation is read-only: it asks the guarded launcher for the existing
+  PR number and independently observes the exact GitHub draft. It never
+  calls publication. The operator launcher must make its reconciliation
+  operation read-only, retain candidates, and durably serialize claims.
+
+  A publication receipt is only an exact pending PR, not review, merge,
+  completion or deployment. User-supplied candidate code never configures
+  the operator checkout, executable, or launcher.
+  """
+
+  alias SymphonyElixir.{BatchCandidate, DeliveryCycle, TrustedAdapterCommand}
+  alias SymphonyElixir.GitHub.{BranchName, OperatorBatchRead, OperatorPublication}
+
+  @operations ~w(delivery_load delivery_validate delivery_failure delivery_claim delivery_reconcile delivery_finish)
+  @type command :: (map(), String.t(), map() -> TrustedAdapterCommand.result())
+  @type result :: {:ok, DeliveryCycle.adapters()} | {:error, :invalid_delivery_adapter_settings}
+
+  @doc """
+  Build callbacks using fixed operator GitHub settings, absolute `:checkout`,
+  `:identity` (BatchCandidate identity), `:publication` (long-lived
+  OperatorPublication PID), and the guarded local command plan. The optional
+  `:prepare_timeout_ms` defaults to 15 seconds.
+  """
+  @spec build(term(), term()) :: result()
+  def build(settings, plan), do: build(settings, plan, &TrustedAdapterCommand.run/3)
+
+  @spec build(term(), term(), command()) :: result()
+  def build(settings, %{operations: ops} = plan, command) when is_list(ops) and is_function(command, 3) do
+    if settings?(settings) and Enum.all?(@operations, &(&1 in ops)) do
+      {:ok, adapters(settings, plan, command)}
+    else
+      {:error, :invalid_delivery_adapter_settings}
+    end
+  end
+
+  def build(_, _, _), do: {:error, :invalid_delivery_adapter_settings}
+
+  defp adapters(settings, plan, command) do
+    run = fn scope, operation, payload -> run(settings, plan, command, scope, operation, payload) end
+
+    %{
+      load: fn scope, limit -> load(run, scope, limit) end,
+      prepare: fn scope, base, changesets -> prepare(settings, scope, base, changesets) end,
+      validate: fn scope, candidate -> validate(run, scope, candidate) end,
+      record_failures: fn scope, candidate, routes -> failures(run, scope, candidate, routes) end,
+      claim: fn scope, intent -> claim(run, scope, intent) end,
+      publish: fn scope, intent -> publish(settings, scope, intent) end,
+      reconcile: fn scope, intent -> reconcile(settings, run, scope, intent) end,
+      finish: fn scope, intent, verdict -> finish(run, scope, intent, verdict) end
+    }
+  end
+
+  defp load(run, scope, limit) when is_integer(limit) and limit in 1..128 do
+    case run.(scope, "delivery_load", %{"limit" => limit}) do
+      {:ok, %{"status" => "ready", "base" => base, "eligible" => eligible, "completed" => completed} = result}
+      when map_size(result) == 5 ->
+        inventory(base, eligible, completed, limit)
+
+      {:ok, %{"status" => "pending", "intent" => intent} = result} when map_size(result) == 3 ->
+        with {:ok, decoded} <- decode_intent(intent), do: {:pending, decoded}
+
+      _ ->
+        {:error, :unverified}
+    end
+  end
+
+  defp load(_, _, _), do: {:error, :unverified}
+
+  defp inventory(base, eligible, complete, limit)
+       when is_list(eligible) and length(eligible) <= limit and is_list(complete) and length(complete) <= 2048 do
+    with true <- sha?(base) and Enum.all?(complete, &reference?/1),
+         {:ok, changes} <- collect(eligible, &changeset/1) do
+      {:ready, %{base: base, eligible: changes, completed: MapSet.new(complete)}}
+    else
+      _ -> {:error, :unverified}
+    end
+  end
+
+  defp inventory(_, _, _, _), do: {:error, :unverified}
+
+  defp changeset(%{"id" => id, "commit" => commit, "paths" => paths, "dependencies" => deps, "priority" => priority} = change)
+       when map_size(change) == 5 and is_integer(priority) and priority in -1000..1000 do
+    if reference?(id) and sha?(commit) and references?(paths, 2048) and references?(deps, 128) do
+      {:ok, %{id: id, commit: commit, paths: paths, dependencies: deps, priority: priority}}
+    else
+      {:error, :unverified}
+    end
+  end
+
+  defp changeset(_), do: {:error, :unverified}
+
+  defp references?(values, limit) when is_list(values) and length(values) <= limit, do: Enum.all?(values, &reference?/1)
+  defp references?(_, _), do: false
+
+  defp prepare(settings, scope, base, changesets) do
+    if scope?(settings, scope) and sha?(base) and changesets?(changesets) do
+      timeout = Map.get(settings, :prepare_timeout_ms, 15_000)
+      bounded_prepare(settings, base, changesets, timeout)
+    else
+      {:error, :unverified}
+    end
+  end
+
+  defp bounded_prepare(settings, base, changesets, timeout) do
+    tag = make_ref()
+
+    {pid, reference} =
+      spawn_monitor(fn ->
+        result = BatchCandidate.prepare(settings.checkout, base, changesets, settings.identity)
+        exit({tag, result})
+      end)
+
+    receive do
+      {:DOWN, ^reference, :process, ^pid, {^tag, result}} -> result
+      {:DOWN, ^reference, :process, ^pid, _} -> {:error, :unverified}
+    after
+      timeout ->
+        Process.exit(pid, :kill)
+        Process.demonitor(reference, [:flush])
+        {:error, :unverified}
+    end
+  end
+
+  defp validate(run, scope, candidate) do
+    with {:ok, json} <- encode_candidate(candidate),
+         {:ok, %{"candidate" => ^json} = reply} <- run.(scope, "delivery_validate", %{"candidate" => json}) do
+      validation_reply(reply, scope, candidate)
+    else
+      _ -> {:error, :unverified}
+    end
+  end
+
+  defp validation_reply(%{"status" => "passed", "key" => key} = reply, scope, candidate) when map_size(reply) == 4 do
+    if reference?(key),
+      do: {:ok, %{snapshot: snapshot(scope, candidate), outcome: :passed, key: key}},
+      else: {:error, :unverified}
+  end
+
+  defp validation_reply(%{"status" => "failed", "routes" => routes} = reply, _, candidate) when map_size(reply) == 4 do
+    with {:ok, exact} <- decode_routes(routes, candidate), do: {:failed, exact}
+  end
+
+  defp validation_reply(_, _, _), do: {:error, :unverified}
+
+  defp failures(run, scope, candidate, routes) do
+    with {:ok, json} <- encode_candidate(candidate),
+         {:ok, encoded} <- encode_routes(routes, candidate),
+         {:ok, %{"status" => "recorded", "candidate" => ^json, "routes" => ^encoded} = reply}
+         when map_size(reply) == 4 <-
+           run.(scope, "delivery_failure", %{"candidate" => json, "routes" => encoded}) do
+      :ok
+    else
+      _ -> {:error, :unverified}
+    end
+  end
+
+  defp claim(run, scope, intent) do
+    with {:ok, json} <- encode_intent(scope, intent) do
+      case run.(scope, "delivery_claim", %{"intent" => json}) do
+        {:ok, %{"intent" => ^json, "status" => "claimed"} = reply} when map_size(reply) == 3 -> :claimed
+        {:ok, %{"intent" => ^json, "status" => "existing"} = reply} when map_size(reply) == 3 -> {:existing, intent}
+        _ -> {:error, :unverified}
+      end
+    end
+  end
+
+  defp publish(settings, scope, intent) do
+    with true <- scope?(settings, scope),
+         {:ok, _} <- encode_intent(scope, intent) do
+      exact = snapshot(scope, intent.candidate)
+      ref = candidate_ref(settings, exact.head)
+
+      case OperatorPublication.publish(settings.publication, exact) do
+        {:ok, %{candidate_ref: ^ref, pull_request: pr}} -> draft_verdict(exact, pr)
+        {:error, :stale_base} -> :stale
+        {:error, :stale_target} -> :stale
+        _ -> :unknown
+      end
+    else
+      _ -> :unknown
+    end
+  end
+
+  defp draft_verdict(%{base: base} = exact, %{status: :awaiting_admission, number: number, url: url, draft: true, target_head: base})
+       when is_integer(number) and number in 1..2_147_483_647 do
+    if url == pr_url(exact.repository, number), do: {:accepted, url}, else: :unknown
+  end
+
+  defp draft_verdict(_, _), do: :unknown
+
+  defp reconcile(settings, run, scope, intent) do
+    with {:ok, json} <- encode_intent(scope, intent),
+         ref <- candidate_ref(settings, intent.candidate.head),
+         {:ok, %{"intent" => ^json, "status" => "found", "number" => number, "candidate_ref" => ^ref} = reply}
+         when map_size(reply) == 5 and is_integer(number) and number in 1..2_147_483_647 <-
+           run.(scope, "delivery_reconcile", %{"intent" => json}),
+         exact <- Map.put(snapshot(scope, intent.candidate), :number, number),
+         {:ok, %{candidate: ^exact, state: :draft, current_base: base}} <- OperatorBatchRead.read(settings, exact),
+         true <- base == exact.base do
+      {:accepted, pr_url(scope.repository, number)}
+    else
+      _ -> :unknown
+    end
+  end
+
+  defp finish(run, scope, intent, verdict) do
+    with {:ok, json} <- encode_intent(scope, intent),
+         {:ok, encoded} <- encode_verdict(scope, verdict),
+         {:ok, %{"intent" => ^json, "verdict" => ^encoded, "status" => "finished"} = reply}
+         when map_size(reply) == 4 <-
+           run.(scope, "delivery_finish", %{"intent" => json, "verdict" => encoded}) do
+      :ok
+    else
+      _ -> {:error, :unverified}
+    end
+  end
+
+  defp encode_verdict(%{repository: repo}, {:accepted, url}) when is_binary(url) do
+    root = "https://github.com/#{repo}/pull/"
+
+    case url do
+      <<^root::binary-size(byte_size(root)), number::binary>> ->
+        if Regex.match?(~r/\A[1-9][0-9]{0,9}\z/, number),
+          do: {:ok, %{"status" => "accepted", "reference" => url}},
+          else: {:error, :unverified}
+
+      _ ->
+        {:error, :unverified}
+    end
+  end
+
+  defp encode_verdict(_, :stale), do: {:ok, %{"status" => "stale"}}
+  defp encode_verdict(_, :rejected), do: {:ok, %{"status" => "rejected"}}
+  defp encode_verdict(_, _), do: {:error, :unverified}
+
+  defp encode_intent(scope, %{id: id, candidate: candidate, validation_key: key} = intent) when map_size(intent) == 3 do
+    with {:ok, json} <- encode_candidate(candidate),
+         %{repository: repo, target: target} <- scope,
+         true <- reference?(key) and id == intent_id(repo, target, candidate) do
+      {:ok, %{"id" => id, "candidate" => json, "validation_key" => key}}
+    else
+      _ -> {:error, :unverified}
+    end
+  end
+
+  defp encode_intent(_, _), do: {:error, :unverified}
+
+  defp decode_intent(%{"id" => id, "candidate" => candidate, "validation_key" => key} = intent) when map_size(intent) == 3 do
+    with {:ok, exact} <- decode_candidate(candidate),
+         true <- is_binary(id) and Regex.match?(~r/\A[0-9a-f]{64}\z/, id) and reference?(key) do
+      {:ok, %{id: id, candidate: exact, validation_key: key}}
+    else
+      _ -> {:error, :unverified}
+    end
+  end
+
+  defp decode_intent(_), do: {:error, :unverified}
+
+  defp intent_id(repo, target, candidate) do
+    %{base: base, head: head, tree: tree, changesets: changesets} = candidate
+    data = {:delivery_cycle_v1, repo, target, base, head, tree, changesets}
+    :crypto.hash(:sha256, :erlang.term_to_binary(data, [:deterministic])) |> Base.encode16(case: :lower)
+  end
+
+  defp encode_candidate(%{base: base, head: head, tree: tree, changesets: changesets} = candidate) when map_size(candidate) == 4 do
+    if base != head and Enum.all?([base, head, tree], &sha?/1) and changesets?(changesets) do
+      {:ok, %{"base" => base, "head" => head, "tree" => tree, "changesets" => changesets}}
+    else
+      {:error, :unverified}
+    end
+  end
+
+  defp encode_candidate(_), do: {:error, :unverified}
+
+  defp decode_candidate(%{"base" => base, "head" => head, "tree" => tree, "changesets" => changesets} = json)
+       when map_size(json) == 4 do
+    candidate = %{base: base, head: head, tree: tree, changesets: changesets}
+    with {:ok, ^json} <- encode_candidate(candidate), do: {:ok, candidate}
+  end
+
+  defp decode_candidate(_), do: {:error, :unverified}
+
+  defp decode_routes(routes, candidate), do: route_list(routes, candidate, &decode_route/1)
+
+  defp encode_routes(routes, candidate) do
+    route_list(routes, candidate, fn
+      %{id: id, commit: commit, kind: :fails_alone} = route when map_size(route) == 3 ->
+        validate_route(id, commit, "fails_alone")
+
+      %{id: id, commit: commit, kind: :interaction} = route when map_size(route) == 3 ->
+        validate_route(id, commit, "interaction")
+
+      _ ->
+        {:error, :unverified}
+    end)
+  end
+
+  defp validate_route(id, commit, kind) do
+    if reference?(id) and sha?(commit),
+      do: {:ok, %{"id" => id, "commit" => commit, "kind" => kind}},
+      else: {:error, :unverified}
+  end
+
+  defp decode_route(%{"id" => id, "commit" => commit, "kind" => kind} = route)
+       when map_size(route) == 3 and kind in ["fails_alone", "interaction"] do
+    with {:ok, _} <- validate_route(id, commit, kind) do
+      kind = if kind == "fails_alone", do: :fails_alone, else: :interaction
+      {:ok, %{id: id, commit: commit, kind: kind}}
+    end
+  end
+
+  defp decode_route(_), do: {:error, :unverified}
+
+  defp route_list([_ | _] = routes, candidate, decoder) when is_list(routes) and length(routes) <= 32 do
+    with {:ok, exact} <- collect(routes, decoder),
+         true <- Enum.all?(exact, &(route_commit(&1) in candidate.changesets)) do
+      {:ok, exact}
+    else
+      _ -> {:error, :unverified}
+    end
+  end
+
+  defp route_list(_, _, _), do: {:error, :unverified}
+
+  defp route_commit(%{commit: commit}), do: commit
+  defp route_commit(%{"commit" => commit}), do: commit
+
+  defp collect(items, decoder) do
+    items
+    |> Enum.reduce_while([], fn item, acc ->
+      case decoder.(item) do
+        {:ok, entry} -> {:cont, [entry | acc]}
+        _ -> {:halt, :invalid}
+      end
+    end)
+    |> case do
+      :invalid -> {:error, :unverified}
+      records -> {:ok, Enum.reverse(records)}
+    end
+  end
+
+  defp snapshot(scope, candidate), do: Map.merge(scope, Map.take(candidate, [:base, :head, :tree]))
+
+  defp run(settings, plan, command, %{repository: repo, target: target} = scope, operation, params) do
+    if scope?(settings, scope) do
+      exact = %{"repository" => repo, "target" => target}
+
+      case command.(plan, operation, Map.put(params, "scope", exact)) do
+        {:ok, %{"scope" => ^exact}} = response -> response
+        _ -> {:error, :unverified}
+      end
+    else
+      {:error, :unverified}
+    end
+  catch
+    _, _ -> {:error, :unverified}
+  end
+
+  defp run(_, _, _, _, _, _), do: {:error, :unverified}
+
+  defp candidate_ref(settings, head), do: "refs/heads/#{settings.candidate_namespace}/#{head}"
+  defp pr_url(repo, number), do: "https://github.com/#{repo}/pull/#{number}"
+
+  defp scope?(%{repository: repo, target: target}, %{repository: repo, target: target} = scope), do: map_size(scope) == 2
+  defp scope?(_, _), do: false
+
+  defp settings?(%{repository: repo, target: target, candidate_namespace: ns, actor_id: actor} = settings) do
+    repo?(repo) and branches?(target, ns) and is_integer(actor) and actor > 0 and local_settings?(settings)
+  end
+
+  defp settings?(_), do: false
+
+  defp local_settings?(%{checkout: checkout, identity: identity, publication: pub, gh_path: gh} = settings) do
+    timeout = Map.get(settings, :prepare_timeout_ms, 15_000)
+
+    absolute?(checkout) and identity?(identity) and is_pid(pub) and absolute?(gh) and
+      is_integer(timeout) and timeout in 1..120_000
+  end
+
+  defp local_settings?(_), do: false
+
+  defp branches?(target, ns) do
+    BranchName.valid?(target) and BranchName.valid?(ns) and target != ns and
+      not String.starts_with?(target, ns <> "/") and not String.starts_with?(ns, target <> "/")
+  end
+
+  defp identity?(%{name: name, email: email, timestamp: date}),
+    do: reference?(name) and reference?(email) and String.contains?(email, "@") and is_integer(date) and date >= 0
+
+  defp identity?(_), do: false
+
+  defp changesets?([_ | _] = values) when is_list(values) and length(values) <= 32,
+    do: Enum.uniq(values) == values and Enum.all?(values, &sha?/1)
+
+  defp changesets?(_), do: false
+
+  defp absolute?(value), do: is_binary(value) and String.starts_with?(value, "/") and not String.contains?(value, <<0>>)
+  defp repo?(value), do: is_binary(value) and Regex.match?(~r/\A[A-Za-z0-9-]+\/[A-Za-z0-9_-][A-Za-z0-9_.-]*\z/, value)
+  defp sha?(value), do: is_binary(value) and Regex.match?(~r/\A[0-9a-f]{40}\z/, value)
+
+  defp reference?(value) do
+    is_binary(value) and byte_size(value) in 1..512 and String.valid?(value) and
+      not Regex.match?(~r/[\x00-\x1f\x7f]/u, value)
+  end
+end
