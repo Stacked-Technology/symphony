@@ -74,6 +74,44 @@ defmodule SymphonyElixir.BatchFailureRoutingTest do
     end
   end
 
+  test "routes dependency group failures as shared evidence and never attributes a member alone" do
+    deps = %{"c" => ["a"]}
+    submissions = [@a, @b, @c, @d]
+    validate = fn ids -> if "c" in ids, do: {:error, {:log_ref, "probe-key"}}, else: :ok end
+    result = BatchIsolation.run(["a", "b", "c", "d"], validate, 12, deps)
+    logs = fn "probe-key" -> "routable-id" end
+
+    assert {:ok, %{release: ["b", "d"], routes: [a, c]}} =
+             BatchFailureRouting.route(submissions, result, logs, deps)
+
+    for {route, member, related} <- [{a, @a, "c"}, {c, @c, "a"}] do
+      assert route == %{
+               submission: member,
+               kind: :dependency_group,
+               dependency_group: ["a", "c"],
+               with_changesets: [related],
+               log_ref: "routable-id"
+             }
+    end
+
+    assert {:error, :invalid_routing_input} = BatchFailureRouting.route(submissions, result, logs, %{})
+  end
+
+  test "preserves passing prerequisites and reports the exact interleaved interaction" do
+    deps = %{"c" => ["a"]}
+
+    validate = fn ids ->
+      if "b" in ids and "c" in ids, do: {:error, {:log_ref, "new-probe"}}, else: :ok
+    end
+
+    result = BatchIsolation.run(["a", "b", "c", "d"], validate, 16, deps)
+
+    assert {:ok, %{release: ["a", "c", "d"], routes: [route]}} =
+             BatchFailureRouting.route([@a, @b, @c, @d], result, fn _ -> "https://invalid/raw-log" end, deps)
+
+    assert route == %{submission: @b, kind: :interaction, with_changesets: ["a", "c"], log_ref: nil}
+  end
+
   test "rejects incomplete, fabricated, duplicate, or reordered identity evidence" do
     for {submissions, result, logs} <- [
           {[], :invalid, @logs},

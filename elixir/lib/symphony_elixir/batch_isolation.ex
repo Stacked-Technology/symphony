@@ -50,6 +50,65 @@ defmodule SymphonyElixir.BatchIsolation do
 
   def run(_, _, _), do: {:error, :invalid_request}
 
+  @doc """
+  Split only between dependency groups. Dependencies include only selected
+  prerequisites (in their original, earlier positions). The validator still
+  receives the flat list in original order. In the result, groups are the
+  units in `changesets`, exclusions and interaction prefixes.
+  """
+  @spec run([changeset()], validator(), pos_integer(), map()) :: {:ok, result()} | {:error, failure()}
+  def run(changesets, validate, max_validations, dependencies) when is_function(validate, 1) do
+    with {:ok, units} <- groups(changesets, dependencies) do
+      run(units, fn selected -> validate.(ordered_members(changesets, selected)) end, max_validations)
+    end
+  end
+
+  def run(_, _, _, _), do: {:error, :invalid_request}
+
+  @doc false
+  @spec groups([changeset()], map()) :: {:ok, [[changeset()]]} | {:error, :invalid_request}
+  def groups([_ | _] = order, dependencies) when is_integer(length(order)) and is_map(dependencies) do
+    with true <- Enum.uniq(order) == order and Enum.all?(Map.keys(dependencies), &(&1 in order)),
+         {:ok, units} <- dependency_groups(order, dependencies) do
+      positions = order |> Enum.with_index() |> Map.new()
+
+      units =
+        units
+        |> Enum.map(fn ids -> Enum.filter(order, &MapSet.member?(ids, &1)) end)
+        |> Enum.sort_by(&Map.fetch!(positions, hd(&1)))
+
+      {:ok, units}
+    else
+      _ -> {:error, :invalid_request}
+    end
+  end
+
+  def groups(_, _), do: {:error, :invalid_request}
+
+  defp dependency_groups(order, dependencies) do
+    order
+    |> Enum.reduce_while({[], MapSet.new()}, fn id, {units, visited} ->
+      with deps when is_integer(length(deps)) <- Map.get(dependencies, id, []),
+           prereqs = MapSet.new(deps),
+           true <- MapSet.subset?(prereqs, visited) do
+        {related, separate} = Enum.split_with(units, &(not MapSet.disjoint?(&1, prereqs)))
+        merged = Enum.reduce(related, MapSet.new([id]), &MapSet.union/2)
+        {:cont, {[merged | separate], MapSet.put(visited, id)}}
+      else
+        _ -> {:halt, :invalid}
+      end
+    end)
+    |> case do
+      {units, _visited} -> {:ok, units}
+      :invalid -> {:error, :invalid_request}
+    end
+  end
+
+  defp ordered_members(order, groups) do
+    selected = MapSet.new(Enum.flat_map(groups, &Function.identity/1))
+    Enum.filter(order, &MapSet.member?(selected, &1))
+  end
+
   defp isolate(changesets, state) do
     candidate = state.accepted ++ changesets
 
