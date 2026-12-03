@@ -40,6 +40,7 @@ defmodule SymphonyElixir.DeliveryCycleTest do
 
   test "a lost response is reconciled read-only and never re-published on the next tick" do
     assert {:held, :publication_unconfirmed} = DeliveryCycle.tick(@settings, adapters(publish: :unknown))
+    assert_received {:prepare, @scope, @base, [@commit_a, @commit_b]}
     assert_received {:claim, @scope, intent}
     assert_received {:publish, @scope, ^intent}
     refute_received {:finish, _, _, _}
@@ -47,6 +48,14 @@ defmodule SymphonyElixir.DeliveryCycleTest do
     assert {:published, @url} = DeliveryCycle.tick(@settings, adapters(load: {:pending, intent}))
     assert_received {:reconcile, @scope, ^intent}
     refute_received {:publish, _, _}
+
+    invalid_schedule = %{integration_window: false, validate_speculative: fn -> :ok end}
+    assert {:published, @url} = DeliveryCycle.tick(@settings, Map.merge(adapters(load: {:pending, intent}), invalid_schedule))
+    assert_received {:reconcile, @scope, ^intent}
+    refute_received {:publish, _, _}
+
+    assert {:held, :invalid_integration_window} = DeliveryCycle.tick(@settings, Map.merge(adapters(), invalid_schedule))
+    refute_received {:prepare, _, _, _}
 
     assert {:held, :pending_intent_unverified} =
              DeliveryCycle.tick(@settings, adapters(load: {:pending, %{intent | id: @base}}))

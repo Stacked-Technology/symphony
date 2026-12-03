@@ -50,7 +50,7 @@ defmodule SymphonyElixir.IntegrationWindow do
           {:ok, speculation()} | {:wait, :disabled | :unproven_predecessor}
   def speculate(true, actual, %{base: base, candidate: candidate}, expected) do
     if exact?(actual, base) and exact?(candidate, expected) and candidate.head != base.head do
-      {:ok, %{actual_base: actual, target: candidate, release_evidence: false}}
+      {:ok, %{actual_base: Map.take(actual, [:head, :tree]), target: Map.take(candidate, [:head, :tree]), release_evidence: false}}
     else
       {:wait, :unproven_predecessor}
     end
@@ -72,7 +72,11 @@ defmodule SymphonyElixir.IntegrationWindow do
   def reconcile(_, _), do: :invalidate
 
   defp decide_verified([], _, _, _), do: {:wait, :empty}
-  defp decide_verified(_, _, _, 0), do: {:wait, :no_slots}
+
+  defp decide_verified(changes, policy, now, 0) do
+    deadline = deadline(changes, policy)
+    if now < deadline, do: {:wait, {:until_ms, deadline}}, else: {:wait, :no_slots}
+  end
 
   defp decide_verified(changes, policy, now, _slots) do
     through_urgent = Enum.find_index(changes, & &1.urgent)
@@ -90,7 +94,7 @@ defmodule SymphonyElixir.IntegrationWindow do
           else: {:halt, acc}
       end)
 
-    deadline = Enum.min_by(changes, & &1.queued_at_ms).queued_at_ms + policy.max_wait_ms
+    deadline = deadline(changes, policy)
     count = length(selected)
 
     case reason(through_urgent, deadline, now, count, length(bounded), policy.max_batch) do
@@ -107,6 +111,8 @@ defmodule SymphonyElixir.IntegrationWindow do
          }}
     end
   end
+
+  defp deadline(changes, policy), do: Enum.min_by(changes, & &1.queued_at_ms).queued_at_ms + policy.max_wait_ms
 
   defp reason(urgent, deadline, now, count, bounded, cap) do
     cond do

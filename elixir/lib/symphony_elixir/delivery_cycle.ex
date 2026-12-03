@@ -1,7 +1,7 @@
 defmodule SymphonyElixir.DeliveryCycle do
   @moduledoc """
-  One bounded, opt-in tick for a trusted delivery owner. This module starts
-  no process. A future supervisor can schedule it and supply its adapters.
+  One bounded, opt-in tick for a trusted delivery owner. DeliveryLoop
+  schedules it and supplies admission for speculative work.
 
   The owner must serialize calls per configured repository/target. Each
   adapter must bound its I/O. The durable store owns candidate retention and
@@ -15,9 +15,31 @@ defmodule SymphonyElixir.DeliveryCycle do
   The publisher must enforce fresh target/head protection and required
   policy at acceptance, not just trust this module's earlier snapshot.
   A published PR is not a merge, task completion, or deployment.
+
+  Set the trusted adapters' optional `:integration_window` map to
+  `max_wait_ms`, `budget`, `default_cost`, and `component_costs` from
+  IntegrationWindow policy. The existing `batch_size` caps the window.
+  A ready summary then includes `available_slots` and each eligible row
+  includes `queued_at_ms` (in the VM's monotonic clock), `urgent`, and
+  `components`. Supply these from trusted admission and capacity policy.
+
+  With a separate `:validate_speculative` callback, a loader may return
+  `{:speculative, summary}` while progressing a verified pending predecessor.
+  This summary has an independently observed `actual_base` snapshot and
+  an exact `predecessor` with `base` and `candidate` snapshots (head and tree).
+  Its `base` and `base_tree` name the projected inventory's base, which
+  must equal the predecessor candidate. The projected `eligible` commits
+  must be preparable on that base and exclude predecessor work. The same
+  capacity and window rules apply. The loader must continue normal progress
+  and provide a freshly admitted `:ready` summary before publication can
+  resume. For each continuously pending predecessor the loop admits one
+  speculative attempt, including preparation. The validator checks in a
+  separate evidence domain. To deduplicate dispatch across owner restarts,
+  bind it durably to the speculative purpose, exact candidate and validation
+  inputs. The loop checks and discards returned speculative receipts.
   """
 
-  alias SymphonyElixir.{BatchFailureRouting, BatchIsolation, IntegrationPlanner}
+  alias SymphonyElixir.{BatchFailureRouting, BatchIsolation, IntegrationPlanner, IntegrationWindow}
 
   @type scope :: %{repository: String.t(), target: String.t()}
   @type settings :: %{mode: :traditional_pr | :batch_pr | :local_first, scope: scope(), batch_size: 1..32}
@@ -38,7 +60,10 @@ defmodule SymphonyElixir.DeliveryCycle do
         }
   @type adapters :: %{
           optional(:failure_isolation) => isolation(),
-          load: (scope(), pos_integer() -> {:ready, map()} | {:pending, intent()} | {:error, term()}),
+          optional(:integration_window) => map(),
+          optional(:validate_speculative) => (scope(), candidate() -> {:ok, map()} | {:error, term()}),
+          load: (scope(), pos_integer() ->
+                   {:ready, map()} | {:pending, intent()} | {:speculative, map()} | {:error, term()}),
           prepare: (scope(), String.t(), [String.t()] -> {:ok, candidate()} | {:error, term()}),
           validate: (scope(), candidate() -> {:ok, map()} | {:failed, [map()]} | {:isolate, map()} | {:error, term()}),
           record_failures: (scope(), candidate(), [map()] -> :ok | {:error, term()}),
@@ -48,7 +73,15 @@ defmodule SymphonyElixir.DeliveryCycle do
           finish: (scope(), intent(), verdict() -> :ok | {:error, term()})
         }
   @type result ::
-          :disabled | :idle | :failures_recorded | :stale | :rejected | {:published, String.t()} | {:held, atom()}
+          :disabled
+          | :idle
+          | :failures_recorded
+          | :speculative_validation_passed
+          | :stale
+          | :rejected
+          | {:published, String.t()}
+          | {:waiting, :no_slots | :predecessor | {:until_ms, integer()}}
+          | {:held, atom()}
 
   @max_inventory 128
   @max_reference_bytes 512
@@ -70,39 +103,106 @@ defmodule SymphonyElixir.DeliveryCycle do
   passing work queued if claiming or publishing fails.
   """
   @spec tick(settings(), adapters()) :: result()
-  def tick(%{mode: :traditional_pr}, _adapters), do: :disabled
+  def tick(settings, adapters), do: tick(settings, adapters, fn _ -> false end)
 
-  def tick(%{mode: mode, scope: %{repository: repo, target: target} = scope, batch_size: limit}, adapters)
+  @doc false
+  @spec tick(settings(), adapters(), (IntegrationWindow.speculation() -> boolean())) :: result()
+  def tick(%{mode: :traditional_pr}, _adapters, _admit_speculation), do: :disabled
+
+  def tick(%{mode: mode, scope: %{repository: repo, target: target} = scope, batch_size: limit}, adapters, admit_speculation)
       when mode in [:batch_pr, :local_first] and limit in 1..32 and is_map(adapters) do
-    if reference?(repo) and reference?(target) and valid_adapters?(adapters) do
-      scope = Map.take(scope, [:repository, :target])
-
-      case adapters.load.(scope, @max_inventory) do
-        {:pending, intent} -> reconcile(scope, intent, adapters)
-        {:ready, summary} -> advance(scope, summary, limit, adapters)
-        _ -> {:held, :state_unavailable}
-      end
+    if reference?(repo) and reference?(target) and valid_adapters?(adapters) and is_function(admit_speculation, 1) do
+      load(Map.take(scope, [:repository, :target]), limit, adapters, admit_speculation)
     else
       {:held, :invalid_settings}
     end
   end
 
-  def tick(_, _), do: {:held, :invalid_settings}
+  def tick(_, _, _), do: {:held, :invalid_settings}
 
-  defp advance(scope, %{base: base, eligible: eligible, completed: %MapSet{} = complete}, limit, adapters)
-       when is_integer(length(eligible)) and length(eligible) <= @max_inventory do
+  defp load(scope, limit, adapters, admit_speculation) do
+    case adapters.load.(scope, @max_inventory) do
+      {:pending, intent} -> reconcile(scope, intent, adapters)
+      {:ready, summary} -> advance(scope, summary, limit, adapters)
+      {:speculative, summary} -> speculate(scope, summary, limit, adapters, admit_speculation)
+      _ -> {:held, :state_unavailable}
+    end
+  end
+
+  defp advance(scope, %{base: base} = summary, limit, adapters) do
     with true <- oid?(base),
-         {:ok, batch} <- IntegrationPlanner.plan(eligible, complete, limit) do
-      case batch.selected do
-        [] -> :idle
-        selected -> prepare(scope, base, selected, adapters)
-      end
+         {:ok, selected} <- select(summary, limit, Map.get(adapters, :integration_window)) do
+      prepare(scope, base, selected, adapters)
     else
-      _ -> {:held, :invalid_inventory}
+      false -> {:held, :invalid_inventory}
+      result -> result
     end
   end
 
   defp advance(_, _, _, _), do: {:held, :invalid_inventory}
+
+  defp select(%{eligible: eligible, completed: %MapSet{} = complete} = summary, limit, policy)
+       when is_integer(length(eligible)) and length(eligible) <= @max_inventory do
+    plan_limit = if is_nil(policy), do: limit, else: @max_inventory
+
+    case IntegrationPlanner.plan(eligible, complete, plan_limit) do
+      {:ok, %{selected: []}} -> :idle
+      {:ok, %{selected: ordered}} -> select_window(ordered, summary, limit, policy)
+      _ -> {:held, :invalid_inventory}
+    end
+  end
+
+  defp select(_, _, _), do: {:held, :invalid_inventory}
+
+  defp select_window(ordered, _summary, _limit, nil), do: {:ok, ordered}
+
+  defp select_window(ordered, summary, limit, policy) when is_map(policy) do
+    availability = %{now_ms: System.monotonic_time(:millisecond), available_slots: Map.get(summary, :available_slots)}
+
+    case IntegrationWindow.decide(ordered, Map.put(policy, :max_batch, limit), availability) do
+      {:start, %{selected: ids}} -> {:ok, Enum.take(ordered, length(ids))}
+      {:wait, reason} -> {:waiting, reason}
+      {:error, :invalid_window} -> {:held, :invalid_integration_window}
+    end
+  end
+
+  defp select_window(_, _, _, _), do: {:held, :invalid_integration_window}
+
+  defp speculate(scope, summary, limit, %{validate_speculative: validate} = adapters, admit)
+       when is_function(validate, 2) do
+    policy = Map.get(adapters, :integration_window)
+
+    with %{base: base, base_tree: tree, actual_base: actual, predecessor: predecessor, available_slots: slots}
+         when is_integer(slots) and slots >= 0 <- summary,
+         {:ok, proof} <- IntegrationWindow.speculate(true, actual, predecessor, %{head: base, tree: tree}),
+         {:ok, selected} <- speculative_selection(summary, limit, policy, slots) do
+      if admit.(proof),
+        do: validate_speculation(scope, base, selected, adapters, validate),
+        else: {:waiting, :predecessor}
+    else
+      {:waiting, _} = waiting -> waiting
+      {:held, _} = held -> held
+      :idle -> :idle
+      _ -> {:held, :speculation_unverified}
+    end
+  end
+
+  defp speculate(_, _, _, _, _), do: {:held, :speculation_unverified}
+
+  defp speculative_selection(_summary, _limit, nil, 0), do: {:waiting, :no_slots}
+  defp speculative_selection(summary, limit, policy, _slots), do: select(summary, limit, policy)
+
+  defp validate_speculation(scope, base, selected, adapters, validate) do
+    commits = Enum.map(selected, & &1.commit)
+
+    with {:ok, candidate} <- exact_candidate(scope, base, commits, adapters),
+         {:ok, receipt} <- validate.(scope, candidate),
+         {:ok, _} <- receipt_key(receipt, scope, candidate) do
+      :speculative_validation_passed
+    else
+      _ -> {:held, :speculative_validation_unconfirmed}
+    end
+  end
 
   defp prepare(scope, base, selected, adapters) do
     commits = Enum.map(selected, & &1.commit)
