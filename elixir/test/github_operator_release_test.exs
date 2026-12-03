@@ -131,6 +131,34 @@ defmodule SymphonyElixir.GitHub.OperatorReleaseTest do
     end
   end
 
+  test "read-only recovery requires exact signed-in readback and the matching durable attempt", %{tmp_dir: dir} do
+    journal = start_journal(dir)
+    {fixture, config} = fixture(journal, %{merged: true})
+    assert {:error, :invalid_operator_release_settings} == OperatorRelease.reconcile(nil, @candidate, journal)
+    assert {:error, :invalid_operator_release_receipt} == OperatorRelease.reconcile(config, nil, journal)
+
+    assert {:error, :invalid_operator_release_receipt} ==
+             OperatorRelease.reconcile(%{config | mode: :invalid}, @candidate, journal)
+
+    assert {:error, :merge_journal_unavailable} == OperatorRelease.reconcile(config, @candidate, :missing_journal)
+    assert {:error, :merge_attempt_not_found} == OperatorRelease.reconcile(config, @candidate, journal)
+    assert {:ok, :dispatch} == ReleaseMergeJournal.claim(journal, intent())
+    assert {:error, :merge_attempt_conflict} == OperatorRelease.reconcile(config, %{@candidate | tree: @other}, journal)
+
+    Agent.update(fixture, &%{&1 | merged: false})
+    assert {:error, :merge_unconfirmed} == OperatorRelease.reconcile(config, @candidate, journal)
+    Agent.update(fixture, &%{&1 | merged: true, final_parents: [@other, @head]})
+    assert {:error, :invalid_merge_evidence} == OperatorRelease.reconcile(config, @candidate, journal)
+    Agent.update(fixture, &%{&1 | final_parents: [@base, @head]})
+    assert {:ok, @merge} == OperatorRelease.reconcile(config, @candidate, journal)
+    assert {:ok, {:confirmed, @merge}} == ReleaseMergeJournal.lookup(journal, intent())
+
+    Agent.update(fixture, &%{&1 | merged: false})
+    assert {:error, :merge_unconfirmed} == OperatorRelease.reconcile(config, @candidate, journal)
+    refute_received {:put, _, _}
+    refute_received {:protection, _}
+  end
+
   defp start_journal(dir), do: start_supervised!({ReleaseMergeJournal, Path.join(dir, "merge.dets")})
   defp intent, do: Map.put(@candidate, :mode, :merge)
 

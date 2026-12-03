@@ -9,7 +9,9 @@ defmodule SymphonyElixir.OperatorDeliveryRuntime do
   draft before asking for new eligible changesets. The launcher's
   `progress_next` must return idle only when no published candidate still
   needs progression; `progress_finish` marks completion only after checked
-  merge evidence. No workspace or workflow configuration can enable this.
+  merge evidence. With both `progress_rebase_plan` and `progress_requeue`
+  registered, a proved unmerged stale batch is rebuilt in the trusted local
+  checkout before an exact idempotent requeue CAS. No workspace or workflow configuration can enable this.
 
   For a source installation, put `import Config` and
   `config :symphony_elixir, :operator_delivery, operator_settings` in an
@@ -44,7 +46,7 @@ defmodule SymphonyElixir.OperatorDeliveryRuntime do
 
   alias SymphonyElixir.{DeliveryBoot, DeliveryLoop, OperatorDeliveryAdapters, OperatorProgressAdapters}
   alias SymphonyElixir.GitHub.{OperatorBatchProgress, OperatorPublication}
-  alias SymphonyElixir.{ReleaseMergeJournal, TrustedAdapterCommand}
+  alias SymphonyElixir.{OperatorStaleRecovery, ReleaseMergeJournal, TrustedAdapterCommand}
 
   @doc "Build no default child. Refuse two active delivery drivers."
   @spec child_specs(term(), [Supervisor.child_spec()]) :: {:ok, [Supervisor.child_spec()]} | {:error, atom()}
@@ -114,11 +116,30 @@ defmodule SymphonyElixir.OperatorDeliveryRuntime do
   end
 
   defp advance_candidate(config, journal, progress, scope, json) do
-    with {:ok, candidate} <- decode_candidate(scope, json),
-         {:ok, {:merged, commit}} <- OperatorBatchProgress.tick(config.settings, candidate, journal, progress) do
-      finish(config, scope, json, commit)
-    else
+    case decode_candidate(scope, json) do
+      {:ok, candidate} -> progress_candidate(config, journal, progress, scope, json, candidate)
       _ -> {:error, :pending_progress}
+    end
+  end
+
+  defp progress_candidate(config, journal, progress, scope, json, candidate) do
+    case OperatorBatchProgress.tick(config.settings, candidate, journal, progress) do
+      {:ok, {:merged, commit}} -> finish(config, scope, json, commit)
+      {:hold, :stale_candidate} -> recover_stale(config, journal, progress, scope, json, candidate)
+      _ -> {:error, :pending_progress}
+    end
+  end
+
+  defp recover_stale(config, journal, progress, scope, json, candidate) do
+    if Enum.all?(~w(progress_rebase_plan progress_requeue), &(&1 in config.command.operations)) do
+      prove = fn -> OperatorBatchProgress.stale_base(config.settings, candidate, journal, progress) end
+      # No new inventory is loaded in this tick, regardless of the outcome.
+      case OperatorStaleRecovery.recover(config.settings, wire_scope(scope), json, prove, &request(config, &1, &2)) do
+        :requeued -> {:error, :stale_requeued}
+        :hold -> {:error, :pending_progress}
+      end
+    else
+      {:error, :pending_progress}
     end
   end
 
@@ -207,10 +228,15 @@ defmodule SymphonyElixir.OperatorDeliveryRuntime do
        )
        when is_binary(context) and is_map(delivery) and is_list(operations) and is_map(ref) do
     valid_check?(context) and journals?(draft, merge) and candidate_ref?(ref) and
-      "progress_next" in operations and "progress_finish" in operations and loop_valid?(config)
+      operations?(operations) and loop_valid?(config)
   end
 
   defp valid?(_), do: false
+
+  defp operations?(operations) do
+    paired = Enum.count(~w(progress_rebase_plan progress_requeue), &(&1 in operations)) in [0, 2]
+    "progress_next" in operations and "progress_finish" in operations and paired
+  end
 
   defp loop_valid?(config) do
     with {:ok, {callbacks, _}} <- build(config, self()),
