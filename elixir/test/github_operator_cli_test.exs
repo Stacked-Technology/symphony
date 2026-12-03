@@ -6,6 +6,8 @@ defmodule SymphonyElixir.GitHub.OperatorCliTest do
   @repo "example/project"
   @target "release/v1.2"
   @head String.duplicate("a", 40)
+  @base String.duplicate("c", 40)
+  @compare "/repos/#{@repo}/compare/#{@base}...#{@head}?per_page=1"
   @result String.duplicate("b", 40)
   @pr "/repos/#{@repo}/pulls/17"
   @merge @pr <> "/merge"
@@ -77,6 +79,36 @@ defmodule SymphonyElixir.GitHub.OperatorCliTest do
     refute_received {:call, _, _, _}
   end
 
+  test "merge mode adds only one read and permits only the bound merge method" do
+    ordinary = client()
+    assert {:error, :out_of_scope} = ordinary.(:get, @compare, nil)
+
+    read_only = client(mode: :merge, base: @base)
+    assert {:ok, %{}} = read_only.(:get, @compare, nil)
+    assert_receive {:call, "/usr/bin/env", args, 5_000}
+    assert List.last(args) == @compare
+    assert {:error, :out_of_scope} = read_only.(:put, @merge, %{@merge_body | "merge_method" => "merge"})
+
+    writable = client(mode: :merge, base: @base, allow_merge: true)
+
+    for compare <- [
+          String.replace(@compare, @base, @result),
+          String.replace(@compare, @head, @result),
+          String.replace(@compare, "per_page=1", "per_page=2"),
+          String.replace(@compare, @repo, "other/project")
+        ] do
+      assert {:error, :out_of_scope} = writable.(:get, compare, nil)
+    end
+
+    assert {:error, :out_of_scope} = writable.(:put, @merge, @merge_body)
+    refute_received {:call, _, _, _}
+    assert {:ok, %{}} = writable.(:put, @merge, %{@merge_body | "merge_method" => "merge"})
+    assert_receive {:call, "/usr/bin/env", args, 5_000}
+    assert Enum.take(args, -5) == [@merge, "-f", "sha=#{@head}", "-f", "merge_method=merge"]
+    assert {:error, :already_attempted} = writable.(:put, @merge, %{@merge_body | "merge_method" => "merge"})
+    refute_received {:call, _, _, _}
+  end
+
   test "allows only an exact matching merged PR to authorize the result commit readback" do
     for guess <- [@closed_pr, put_in(@closed_pr, ["base", "ref"], "main"), %{@closed_pr | "merge_commit_sha" => "bad"}, %{@closed_pr | "number" => 18}] do
       request = client(reply: fn args -> if List.last(args) == @pr, do: {:ok, Jason.encode!(guess)}, else: {:ok, ~s({"ok":true})} end)
@@ -118,6 +150,9 @@ defmodule SymphonyElixir.GitHub.OperatorCliTest do
     assert {:stop, :invalid_operator_cli_options} = OperatorCli.init(settings(timeout_ms: 30_001))
     assert {:stop, :invalid_operator_cli_options} = OperatorCli.init(settings(number: 0))
     assert {:stop, :invalid_operator_cli_options} = OperatorCli.init(settings(allow_merge: "true"))
+    assert {:stop, :invalid_operator_cli_options} = OperatorCli.init(settings(mode: :merge))
+    assert {:stop, :invalid_operator_cli_options} = OperatorCli.init(settings(mode: :merge, base: @head))
+    assert {:stop, :invalid_operator_cli_options} = OperatorCli.init(settings(mode: :rebase, base: @base))
   end
 
   @tag :tmp_dir
