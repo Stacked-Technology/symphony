@@ -69,14 +69,14 @@ defmodule SymphonyElixir.IntegrationPlanner do
 
   defp blockers(held, completed) do
     Map.new(held, fn {id, _change} ->
-      {_, missing, cycle} = walk(id, held, completed, MapSet.new(), {MapSet.new(), MapSet.new(), false})
+      {_, missing, cycle} = walk(id, held, completed, %{}, {MapSet.new(), MapSet.new(), false})
       {id, %{missing_dependencies: Enum.sort(missing), cycle: cycle}}
     end)
   end
 
   defp walk(id, held, completed, active, {visited, missing, cycle} = result) do
     cond do
-      MapSet.member?(active, id) ->
+      Map.has_key?(active, id) ->
         {visited, missing, true}
 
       MapSet.member?(visited, id) or MapSet.member?(completed, id) ->
@@ -86,7 +86,7 @@ defmodule SymphonyElixir.IntegrationPlanner do
         {visited, MapSet.put(missing, id), cycle}
 
       true ->
-        active = MapSet.put(active, id)
+        active = Map.put(active, id, true)
         result = {MapSet.put(visited, id), missing, cycle}
         Enum.reduce(held[id].dependencies, result, &walk(&1, held, completed, active, &2))
     end
