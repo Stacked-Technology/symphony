@@ -53,6 +53,9 @@ defmodule SymphonyElixir.Linear.Archiver do
   end
 
   @impl true
+  def format_status(status), do: Map.put(status, :state, :redacted)
+
+  @impl true
   def handle_info(:sweep, key) do
     with {:ok, %{tracker: tracker}} <- Config.settings(),
          :ok <- sweep(tracker, key, DateTime.utc_now(), &request/3) do

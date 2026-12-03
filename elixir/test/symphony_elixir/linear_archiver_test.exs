@@ -73,6 +73,10 @@ defmodule SymphonyElixir.LinearArchiverTest do
     assert {:error, :list_failed} = Archiver.sweep(@tracker, nil, @now, req)
   end
 
+  test "worker status does not expose its archive credential" do
+    assert %{state: :redacted, message: :sweep} = Archiver.format_status(%{state: "secret", message: :sweep})
+  end
+
   test "runtime sweep reads hot workflow settings and uses the real client transport" do
     path = Workflow.workflow_file_path()
     File.write!(path, File.read!(path) |> String.replace("tracker:", "tracker:\n  archive_after_minutes: 4320", global: false))
