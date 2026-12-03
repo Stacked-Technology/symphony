@@ -68,6 +68,7 @@ defmodule SymphonyElixir.OperatorDeliveryRuntimeTest do
     invalid_opt_ins = [
       %{integration_window: @window},
       %{integration_window: %{}},
+      %{integration_window: :automatic},
       %{speculation: true},
       %{speculation: :yes}
     ]
@@ -211,6 +212,81 @@ defmodule SymphonyElixir.OperatorDeliveryRuntimeTest do
     assert normal["tree"] == projected["tree"] and normal["head"] != projected["head"]
     assert_receive {:normal_claim, %{"candidate" => ^normal, "validation_key" => "landed-proof"}}, 2_000
     refute_received {:speculation_checked, _}
+  end
+
+  test "a failed target read holds ready inventory without validating it", %{tmp_dir: dir} do
+    fixture = speculation_fixture(dir)
+    state = start_supervised!({Agent, fn -> %{phase: :ready, granted: true} end})
+    receiver = self()
+
+    config =
+      speculation_config(dir, state, fixture, receiver)
+      |> put_in([:candidate_ref, :base], fn @repo, @target ->
+        send(receiver, :target_lookup)
+        exit(:connection_lost)
+      end)
+      |> Map.put(:interval_ms, 30_000)
+
+    start_supervised!({OperatorDeliveryRuntime, config})
+    assert_receive :target_lookup, 2_000
+    assert_runtime_hold(:state_unavailable)
+    refute_received {:normal_check, _}
+    refute_received {:normal_claim, _}
+  end
+
+  test "an unverified pending proposal holds without falling through to normal validation", %{tmp_dir: dir} do
+    fixture = speculation_fixture(dir)
+    state = start_supervised!({Agent, fn -> %{phase: :pending, granted: false} end})
+    receiver = self()
+    config = Map.put(speculation_config(dir, state, fixture, receiver), :interval_ms, 30_000)
+
+    cases = [
+      {:unavailable_progress, :state_unavailable},
+      {:lost_base_commit, :speculation_unverified},
+      {:malformed_projection, :speculation_unverified},
+      {:lost_plan_worker, :speculation_unverified},
+      {:forged_claim, :speculative_validation_unconfirmed}
+    ]
+
+    for {fault, expected} <- cases do
+      start_supervised!({OperatorDeliveryRuntime, with_speculation_fault(config, fault, receiver)})
+      assert_receive {:speculation_fault, ^fault, worker}, 2_000
+      if fault == :lost_plan_worker, do: Process.exit(worker, :kill)
+      assert_runtime_hold(expected)
+      refute_received {:speculation_checked, _}
+      refute_received {:normal_check, _}
+      refute_received {:normal_claim, _}
+      assert :ok == stop_supervised(OperatorDeliveryRuntime)
+    end
+  end
+
+  test "a draft readied during observation stays pending without sending another readiness write", %{tmp_dir: dir} do
+    ready = start_supervised!({Agent, fn -> false end})
+    receiver = self()
+
+    config =
+      setup_config(dir, fn
+        "progress_next", args ->
+          response(args, %{"status" => "ready", "candidate" => @wire})
+
+        "progress_policy", %{"candidate" => @wire, "action" => "mark_ready", "proof" => %{"phase" => "draft"}} ->
+          Agent.update(ready, fn _ -> true end)
+          {:ok, %{"candidate" => @wire, "action" => "mark_ready", "status" => "allow"}}
+
+        operation, _ ->
+          send(receiver, {:unexpected_progress_command, operation})
+          {:hold, :unknown}
+      end)
+      |> put_in([:settings, :runner], fn _, args, _ ->
+        draft = not Agent.get(ready, & &1)
+        if not draft and List.last(args) == @branch_path, do: send(receiver, :ready_observed)
+        stale_rest(args, Map.put(@candidate, :draft, draft), @base)
+      end)
+
+    start_supervised!({OperatorDeliveryRuntime, config})
+    assert_receive :ready_observed, 2_000
+    assert_runtime_hold(:state_unavailable)
+    refute_received {:unexpected_progress_command, _}
   end
 
   test "a timed-out tick leaves the bounded speculative command able to finish cleanup", %{tmp_dir: dir} do
@@ -799,6 +875,58 @@ defmodule SymphonyElixir.OperatorDeliveryRuntimeTest do
 
   defp wire_row(id, commit, path, priority, dependencies \\ []) do
     %{"id" => id, "commit" => commit, "paths" => [path], "dependencies" => dependencies, "priority" => priority}
+  end
+
+  defp with_speculation_fault(config, :unavailable_progress, receiver) do
+    put_in(config, [:settings, :runner], fn _, _, _ ->
+      send(receiver, {:speculation_fault, :unavailable_progress, self()})
+      {:error, :unknown}
+    end)
+  end
+
+  defp with_speculation_fault(config, :lost_base_commit, receiver) do
+    put_in(config, [:candidate_ref, :commit], fn _, _ ->
+      send(receiver, {:speculation_fault, :lost_base_commit, self()})
+      exit(:connection_lost)
+    end)
+  end
+
+  defp with_speculation_fault(config, fault, receiver) do
+    command = if fault == :forged_claim, do: "progress_speculation_claim", else: "progress_speculation_plan"
+    respond = config.command_runner
+
+    Map.put(config, :command_runner, fn
+      plan, ^command, args ->
+        send(receiver, {:speculation_fault, fault, self()})
+        speculation_fault_reply(fault, respond, plan, command, args)
+
+      plan, operation, args ->
+        respond.(plan, operation, args)
+    end)
+  end
+
+  defp speculation_fault_reply(:malformed_projection, respond, plan, command, args) do
+    {:ok, %{"eligible" => [row]} = reply} = respond.(plan, command, args)
+    {:ok, Map.put(reply, "eligible", [Map.delete(row, "dependencies")])}
+  end
+
+  defp speculation_fault_reply(:lost_plan_worker, _, _, _, _) do
+    receive do
+      :cancel -> {:hold, :unknown}
+    after
+      3_000 -> {:hold, :unknown}
+    end
+  end
+
+  defp speculation_fault_reply(:forged_claim, _, _, _, args) do
+    forged = put_in(args, ["candidate", "tree"], @tree)
+    response(forged, %{"status" => "dispatch"})
+  end
+
+  defp assert_runtime_hold(reason) do
+    loop = runtime_loop()
+    wait_for_tick(loop, 120)
+    assert %{last_result: {:held, ^reason}} = DeliveryLoop.status(loop)
   end
 
   defp runtime_loop, do: :global.whereis_name({DeliveryLoop, @repo, @target})
