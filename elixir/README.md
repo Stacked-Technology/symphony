@@ -166,6 +166,33 @@ Notes:
 - `tracker.required_labels` is optional. When set, an issue must have every
   configured label to dispatch or continue running. Label matching ignores
   case and surrounding whitespace. A blank configured label matches no issue.
+- Linear issues can opt into pinned Codex models and efforts with
+  `codex.label_profiles`. Only configured labels match (case and surrounding
+  whitespace are ignored). Use exactly one profile label per issue. The
+  optional `codex.fast_label` is separate and must be paired with a profile
+  that declares the provider's supported `fast_tier` ID. A profile without
+  the fast label uses Standard. Unmatched issues continue using existing
+  Codex defaults. Choices are pinned across all turns of that worker attempt;
+  label or workflow edits apply to a later attempt, not the running one.
+  Ambiguous or unsupported selections are rejected without a fallback.
+  This opt-in uses the JSON-RPC fields verified against Codex CLI 0.173.0;
+  verify your installed app-server schema and account's model/tier support
+  before enabling a profile. Illustrative configuration (replace with exact
+  models, efforts, and tier IDs your account supports):
+
+  ```yaml
+  codex:
+    label_profiles:
+      easy:
+        model: gpt-6-luna
+        effort: low
+      deep:
+        model: gpt-6.2-sol
+        effort: xhigh
+        fast_tier: priority
+    fast_label: fast
+  ```
+
 - Safer Codex defaults are used when policy fields are omitted:
   - `codex.approval_policy` defaults to `{"reject":{"sandbox_approval":true,"rules":true,"mcp_elicitations":true}}`
   - `codex.thread_sandbox` defaults to `workspace-write`

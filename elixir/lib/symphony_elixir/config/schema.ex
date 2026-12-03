@@ -176,9 +176,13 @@ defmodule SymphonyElixir.Config.Schema do
     use Ecto.Schema
     import Ecto.Changeset
 
+    alias SymphonyElixir.Codex.IssueProfile
+
     @primary_key false
     embedded_schema do
       field(:command, :string, default: "codex app-server")
+      field(:label_profiles, :map, default: %{})
+      field(:fast_label, :string)
 
       field(:approval_policy, StringOrMap,
         default: %{
@@ -204,6 +208,8 @@ defmodule SymphonyElixir.Config.Schema do
         attrs,
         [
           :command,
+          :label_profiles,
+          :fast_label,
           :approval_policy,
           :thread_sandbox,
           :turn_sandbox_policy,
@@ -214,6 +220,7 @@ defmodule SymphonyElixir.Config.Schema do
         empty_values: []
       )
       |> validate_required([:command])
+      |> validate_label_profiles()
       |> validate_change(:command, fn :command, command ->
         if command != "" and String.trim(command) == "" do
           [command: "can't be blank"]
@@ -224,6 +231,13 @@ defmodule SymphonyElixir.Config.Schema do
       |> validate_number(:turn_timeout_ms, greater_than: 0)
       |> validate_number(:read_timeout_ms, greater_than: 0)
       |> validate_number(:stall_timeout_ms, greater_than_or_equal_to: 0)
+    end
+
+    defp validate_label_profiles(changeset) do
+      case IssueProfile.config_error(get_field(changeset, :label_profiles), get_field(changeset, :fast_label)) do
+        nil -> changeset
+        reason -> add_error(changeset, :label_profiles, reason)
+      end
     end
   end
 
