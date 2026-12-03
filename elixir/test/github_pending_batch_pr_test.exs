@@ -20,12 +20,22 @@ defmodule SymphonyElixir.GitHub.PendingBatchPrTest do
   @base_path @prefix <> "branches/release%2Fv1.2"
   @head_path @prefix <> "branches/batch%2Fcandidates%2F#{@head}"
   @commit_path @prefix <> "git/commits/#{@head}"
+  @compare_path @prefix <> "compare/#{@base}...#{@head}?per_page=1"
+  @parents [%{"sha" => @tree}, %{"sha" => @new_target}]
+  @ahead %{
+    "status" => "ahead",
+    "ahead_by" => 4,
+    "behind_by" => 0,
+    "base_commit" => %{"sha" => @base},
+    "merge_base_commit" => %{"sha" => @base}
+  }
 
   test "one draft write survives a lost response and closing the client's process", %{tmp_dir: dir} do
     {fixture, opts} = fixture(dir, %{post_reply: {:error, :timeout}, hide_after_post: true})
     {:ok, client} = PendingBatchPr.start_link(opts)
     assert {:error, :unknown} = PendingBatchPr.open(client, @snapshot)
     assert_receive {:post, request}
+    refute_received :compare
     assert request["draft"] and not request["maintainer_can_modify"]
     assert request["base"] == @target and request["head"] == @branch
     assert request["body"] =~ ~r/<!-- symphony-pending-batch:[0-9a-f]{64} -->/
@@ -66,6 +76,63 @@ defmodule SymphonyElixir.GitHub.PendingBatchPrTest do
     Agent.update(fixture, &Map.merge(&1, %{commit_tree: @tree, broken_branch: true}))
     assert {:error, :unknown} = PendingBatchPr.open(client, @snapshot)
     assert {:error, :rejected} = PendingBatchPr.open(client, %{@snapshot | target: "main"})
+    refute_received {:post, _}
+  end
+
+  test "opens an attributed multi-parent draft only against its exact proven ancestor", %{tmp_dir: dir} do
+    {fixture, opts} = fixture(dir, %{parents: @parents})
+    client = start_supervised!({PendingBatchPr, opts})
+    assert {:ok, %{status: :awaiting_admission}} = PendingBatchPr.open(client, @snapshot)
+    assert_receive :compare
+    assert_receive {:post, _}
+    assert {:ok, %{status: :awaiting_admission}} = PendingBatchPr.open(client, @snapshot)
+    refute_received :compare
+    refute_received {:post, _}
+
+    Agent.update(fixture, &Map.put(&1, :candidate_sha, @new_target))
+    assert {:error, :unknown} = PendingBatchPr.open(client, @snapshot)
+    refute_received {:post, _}
+  end
+
+  test "holds bad comparison or malformed parents and does not claim a moved snapshot", %{tmp_dir: dir} do
+    {fixture, opts} = fixture(dir, %{parents: @parents})
+    client = start_supervised!({PendingBatchPr, opts})
+
+    for compare <- [
+          %{@ahead | "merge_base_commit" => %{"sha" => @new_target}},
+          %{@ahead | "base_commit" => %{"sha" => @new_target}},
+          %{@ahead | "behind_by" => 1},
+          %{@ahead | "ahead_by" => 0},
+          %{@ahead | "status" => "diverged"}
+        ] do
+      Agent.update(fixture, &Map.put(&1, :compare, compare))
+      assert {:error, :unknown} = PendingBatchPr.open(client, @snapshot)
+      assert_receive :compare
+    end
+
+    for parents <- [[], [%{"sha" => @tree}], [%{"sha" => @tree}, %{}], [%{"sha" => @head} | @parents]] do
+      Agent.update(fixture, &Map.put(&1, :parents, parents))
+      assert {:error, :unknown} = PendingBatchPr.open(client, @snapshot)
+      refute_received :compare
+    end
+
+    Agent.update(fixture, &Map.merge(&1, %{parents: @parents, compare: @ahead, move_candidate_on_compare: true}))
+    assert {:error, :unknown} = PendingBatchPr.open(client, @snapshot)
+    assert_receive :compare
+    refute_received {:post, _}
+
+    Agent.update(fixture, fn state ->
+      %{state | candidate_sha: @head}
+      |> Map.merge(%{move_candidate_on_compare: false, move_target_on_compare: true})
+    end)
+
+    assert {:error, :stale_target} = PendingBatchPr.open(client, @snapshot)
+    assert_receive :compare
+    refute_received {:post, _}
+
+    Agent.update(fixture, &Map.merge(&1, %{target_sha: @base, move_target_on_compare: false}))
+    assert {:ok, %{status: :awaiting_admission}} = PendingBatchPr.open(client, @snapshot)
+    assert_receive {:post, _}
     refute_received {:post, _}
   end
 
@@ -130,7 +197,11 @@ defmodule SymphonyElixir.GitHub.PendingBatchPrTest do
         Agent.get(fixture, &branch_response(&1, @branch, :candidate_sha))
 
       :get, @commit_path, nil ->
-        Agent.get(fixture, &{:ok, %{"sha" => @head, "tree" => %{"sha" => &1.commit_tree}, "parents" => [%{"sha" => @base}]}})
+        Agent.get(fixture, &commit_response/1)
+
+      :get, @compare_path, nil ->
+        send(observer, :compare)
+        Agent.get_and_update(fixture, &compare_response/1)
 
       :post, @pulls, body ->
         send(observer, {:post, body})
@@ -138,6 +209,21 @@ defmodule SymphonyElixir.GitHub.PendingBatchPrTest do
     end
 
     {fixture, [repository: @repo, target: @target, candidate_namespace: @namespace, actor_id: @actor, journal: Path.join(dir, "pending.dets"), request: request]}
+  end
+
+  defp commit_response(state) do
+    parents = Map.get(state, :parents, [%{"sha" => @base}])
+    {:ok, %{"sha" => @head, "tree" => %{"sha" => state.commit_tree}, "parents" => parents}}
+  end
+
+  defp compare_response(state) do
+    next = %{
+      state
+      | candidate_sha: if(state[:move_candidate_on_compare], do: @new_target, else: state.candidate_sha),
+        target_sha: if(state[:move_target_on_compare], do: @new_target, else: state.target_sha)
+    }
+
+    {{:ok, Map.get(state, :compare, @ahead)}, next}
   end
 
   defp branch_response(state, branch, key) do

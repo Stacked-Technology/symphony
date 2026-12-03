@@ -16,6 +16,7 @@ defmodule SymphonyElixir.GitHub.OperatorDraftCliTest do
   @target_path @prefix <> "branches/release%2Fv1.2"
   @head_path @prefix <> "branches/batch%2Fcandidates%2F#{@head}"
   @commit_path @prefix <> "git/commits/#{@head}"
+  @compare_path @prefix <> "compare/#{@base}...#{@head}?per_page=1"
   @scope [repository: @repo, target: @target, candidate_namespace: @namespace, actor_id: @actor]
   @opts @scope ++ [base: @base, head: @head, tree: @tree, gh_path: "/test/bin/gh"]
   @key :crypto.hash(:sha256, :erlang.term_to_binary({:pending_batch_pr, @repo, @target, @branch, @base, @head, @tree}))
@@ -33,7 +34,7 @@ defmodule SymphonyElixir.GitHub.OperatorDraftCliTest do
     request = client([], fn _ -> {:ok, "[]"} end)
     list = @pulls <> "?" <> ReleasePublisher.pulls_query(@repo, @branch, @target)
 
-    for path <- [list, @target_path, @head_path, @commit_path] do
+    for path <- [list, @target_path, @head_path, @commit_path, @compare_path] do
       assert {:ok, []} = request.(:get, path, nil)
       assert_receive {:call, "/usr/bin/env", args, 5_000}
 
@@ -57,6 +58,11 @@ defmodule SymphonyElixir.GitHub.OperatorDraftCliTest do
     assert {:error, :out_of_scope} = request.(:get, @pulls, nil)
     assert {:error, :out_of_scope} = request.(:get, list <> "&page=2", nil)
     assert {:error, :out_of_scope} = request.(:get, @target_path, %{})
+    assert {:error, :out_of_scope} = request.(:get, @compare_path, %{})
+    assert {:error, :out_of_scope} = request.(:get, @compare_path <> "&page=2", nil)
+    assert {:error, :out_of_scope} = request.(:get, @prefix <> "compare/#{@head}...#{@base}?per_page=1", nil)
+    assert {:error, :out_of_scope} = request.(:get, String.replace(@compare_path, @repo, "other/project"), nil)
+    assert {:error, :out_of_scope} = request.(:post, @compare_path, @body)
     assert {:error, :out_of_scope} = request.(:post, @pulls, @body)
     assert {:error, :out_of_scope} = request.(:put, @pulls <> "/1/merge", %{})
     refute_received {:call, _, _, _}
