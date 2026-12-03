@@ -8,6 +8,7 @@ defmodule SymphonyElixir.Orchestrator do
   import Bitwise, only: [<<<: 2]
 
   alias SymphonyElixir.{AgentRunner, Config, StatusDashboard, Tracker, Workspace}
+  alias SymphonyElixir.Codex.IssueProfile
   alias SymphonyElixir.Tracker.Issue
 
   @continuation_retry_delay_ms 1_000
@@ -396,9 +397,9 @@ defmodule SymphonyElixir.Orchestrator do
   end
 
   @doc false
-  @spec sort_issues_for_dispatch_for_test([Issue.t()]) :: [Issue.t()]
-  def sort_issues_for_dispatch_for_test(issues) when is_list(issues) do
-    sort_issues_for_dispatch(issues)
+  @spec sort_issues_for_dispatch_for_test([Issue.t()], map()) :: [Issue.t()]
+  def sort_issues_for_dispatch_for_test(issues, settings \\ Config.settings!()) when is_list(issues) do
+    sort_issues_for_dispatch(issues, settings)
   end
 
   @doc false
@@ -783,7 +784,7 @@ defmodule SymphonyElixir.Orchestrator do
     terminal_states = terminal_state_set()
 
     issues
-    |> sort_issues_for_dispatch()
+    |> sort_issues_for_dispatch(Config.settings!())
     |> Enum.reduce(state, fn issue, state_acc ->
       if should_dispatch_issue?(issue, state_acc, active_states, terminal_states) do
         dispatch_issue(state_acc, issue)
@@ -793,15 +794,27 @@ defmodule SymphonyElixir.Orchestrator do
     end)
   end
 
-  defp sort_issues_for_dispatch(issues) when is_list(issues) do
+  defp sort_issues_for_dispatch(issues, settings) when is_list(issues) do
     Enum.sort_by(issues, fn
       %Issue{} = issue ->
-        {priority_rank(issue.priority), issue_created_at_sort_key(issue), issue.identifier || issue.id || ""}
+        {priority_rank(issue.priority), urgent_fast_rank(issue, settings), issue_created_at_sort_key(issue), issue.identifier || issue.id || ""}
 
       _ ->
-        {priority_rank(nil), issue_created_at_sort_key(nil), ""}
+        {priority_rank(nil), 1, issue_created_at_sort_key(nil), ""}
     end)
   end
+
+  defp urgent_fast_rank(
+         %Issue{priority: 1} = issue,
+         %{agent: %{prioritize_urgent_fast: true}, tracker: %{kind: "linear"}, codex: codex}
+       ) do
+    case IssueProfile.resolve(issue, "linear", codex) do
+      {:ok, %IssueProfile{service_tier: tier}} when tier != "default" -> 0
+      _ -> 1
+    end
+  end
+
+  defp urgent_fast_rank(_issue, _settings), do: 1
 
   defp priority_rank(priority) when is_integer(priority) and priority in 1..4, do: priority
   defp priority_rank(_priority), do: 5

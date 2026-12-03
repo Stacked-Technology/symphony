@@ -717,6 +717,34 @@ defmodule SymphonyElixir.WorkspaceAndConfigTest do
     assert Enum.map(sorted, & &1.identifier) == ["MT-200", "MT-201", "MT-199"]
   end
 
+  test "urgent Fast dispatch ranking is opt-in and retains priorities and FIFO within each group" do
+    alias SymphonyElixir.Config.Schema
+
+    codex = %{
+      fast_label: "Fast",
+      label_profiles: %{"Sol" => %{"model" => "pinned-sol", "effort" => "high", "fast_tier" => "priority"}}
+    }
+
+    {:ok, legacy} = Schema.parse(%{tracker: %{kind: "linear"}, codex: codex})
+    assert legacy.agent.prioritize_urgent_fast == false
+
+    {:ok, enabled} =
+      Schema.parse(%{tracker: %{kind: "linear"}, codex: codex, agent: %{prioritize_urgent_fast: true}})
+
+    old_urgent = %Issue{id: "old", priority: 1, created_at: ~U[2026-01-01 00:00:00Z]}
+    older_fast = %Issue{id: "fast-old", priority: 1, labels: ["Sol", " FAST "], created_at: ~U[2026-01-02 00:00:00Z]}
+    newer_fast = %Issue{id: "fast-new", priority: 1, labels: ["SOL", "fast"], created_at: ~U[2026-01-03 00:00:00Z]}
+    fast_without_profile = %Issue{id: "missing-profile", priority: 1, labels: ["fast"], created_at: ~U[2026-01-04 00:00:00Z]}
+    lower_fast = %Issue{id: "high-fast", priority: 2, labels: ["Sol", "Fast"], created_at: ~U[2025-12-01 00:00:00Z]}
+    issues = [lower_fast, newer_fast, fast_without_profile, old_urgent, older_fast]
+
+    assert Orchestrator.sort_issues_for_dispatch_for_test(issues, legacy) ==
+             [old_urgent, older_fast, newer_fast, fast_without_profile, lower_fast]
+
+    assert Orchestrator.sort_issues_for_dispatch_for_test(issues, enabled) ==
+             [older_fast, newer_fast, old_urgent, fast_without_profile, lower_fast]
+  end
+
   test "provider-marked blocked issue is not dispatch-eligible" do
     state = %Orchestrator.State{
       max_concurrent_agents: 3,
