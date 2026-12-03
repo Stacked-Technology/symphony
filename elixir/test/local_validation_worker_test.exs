@@ -12,16 +12,37 @@ defmodule SymphonyElixir.LocalValidationWorkerTest do
     on_exit(fn -> File.rm_rf!(root) end)
     File.chmod!(root, 0o700)
 
+    commands_dir = root <> "-commands"
+    File.mkdir!(commands_dir)
+    File.chmod!(commands_dir, 0o700)
+    on_exit(fn -> File.rm_rf!(commands_dir) end)
+
+    bins =
+      Map.new(["printf", "false", "printenv", "sleep"], fn name ->
+        path = Path.join(commands_dir, name)
+        source = System.find_executable(name)
+
+        case :os.type() do
+          {:unix, :darwin} ->
+            {name, source}
+
+          _ ->
+            File.cp!(source, path)
+            File.chmod!(path, 0o700)
+            {name, path}
+        end
+      end)
+
     runner = %{
       checkout: root,
       owner_uid: File.stat!(root).uid,
-      commands: %{"ok" => {"/usr/bin/printf", ["%s", "local output"]}},
+      commands: %{"ok" => {bins["printf"], ["%s", "local output"]}},
       snapshot: fn ^root -> {:ok, @snapshot} end,
       timeout_ms: 2_000,
       log_bytes: 1_000
     }
 
-    %{plan: runner, root: root}
+    %{plan: runner, root: root, bins: bins}
   end
 
   test "runs the pinned program and returns opaque evidence, never output", %{plan: plan} do
@@ -36,12 +57,12 @@ defmodule SymphonyElixir.LocalValidationWorkerTest do
            }
   end
 
-  test "recognizes a definite nonzero exit only after verifying the exact checkout again", %{plan: plan, root: root} do
+  test "recognizes a definite nonzero exit only after verifying the exact checkout again", %{plan: plan, root: root, bins: bins} do
     owner = self()
 
     plan = %{
       plan
-      | commands: %{"failed" => {"/usr/bin/false", []}},
+      | commands: %{"failed" => {bins["false"], []}},
         snapshot: fn ^root ->
           send(owner, :presence_checked)
           {:ok, @snapshot}
@@ -53,8 +74,8 @@ defmodule SymphonyElixir.LocalValidationWorkerTest do
     assert_received :presence_checked
   end
 
-  test "isolates the child environment", %{plan: plan} do
-    plan = %{plan | commands: %{"probe" => {"/usr/bin/printenv", ["HOME"]}}}
+  test "isolates the child environment", %{plan: plan, bins: bins} do
+    plan = %{plan | commands: %{"probe" => {bins["printenv"], ["HOME"]}}}
     assert {:ok, evidence} = LocalValidationWorker.run(plan, @candidate, "probe")
 
     assert evidence.output_sha256 ==
@@ -111,9 +132,9 @@ defmodule SymphonyElixir.LocalValidationWorkerTest do
              {:hold, :execution_unknown}
   end
 
-  test "holds on deadline, oversized output and unavailable execution", %{plan: plan} do
+  test "holds on deadline, oversized output and unavailable execution", %{plan: plan, bins: bins} do
     assert LocalValidationWorker.run(%{plan | log_bytes: 3}, @candidate, "ok") == {:hold, :output_limit}
-    slow = %{plan | commands: %{"wait" => {"/bin/sleep", ["1"]}}, timeout_ms: 50}
+    slow = %{plan | commands: %{"wait" => {bins["sleep"], ["1"]}}, timeout_ms: 50}
     assert LocalValidationWorker.run(slow, @candidate, "wait") == {:hold, :deadline}
 
     assert LocalValidationWorker.run(%{plan | snapshot: fn _ -> exit(:normal) end}, @candidate, "ok") ==
