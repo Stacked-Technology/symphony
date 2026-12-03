@@ -116,7 +116,11 @@ defmodule SymphonyElixir.DeliveryLoop do
     {pid, monitor} =
       :erlang.spawn_opt(
         fn ->
-          admit = fn proof -> GenServer.call(parent, {:admit_speculation, proof}) end
+          admit = fn
+            {:skip_projection, predecessor} -> attempted?(state.last_speculation, predecessor)
+            proof -> GenServer.call(parent, {:admit_speculation, proof})
+          end
+
           result = DeliveryCycle.tick(state.settings, state.adapters, admit)
           send(parent, {:delivery_result, self(), result})
         end,
@@ -156,6 +160,9 @@ defmodule SymphonyElixir.DeliveryLoop do
 
     :ok
   end
+
+  defp attempted?(%{actual_base: %{head: base}, target: %{head: head, tree: tree}}, %{base: base, head: head, tree: tree}), do: true
+  defp attempted?(_, _), do: false
 
   defp outcome({:result, result}, :normal), do: result
   defp outcome(:timed_out, _), do: {:held, :tick_timed_out}

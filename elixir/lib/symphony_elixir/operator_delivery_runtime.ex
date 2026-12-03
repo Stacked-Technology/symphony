@@ -40,13 +40,51 @@ defmodule SymphonyElixir.OperatorDeliveryRuntime do
   queued. The runtime binds the same managed validator to exact subset
   candidates; callbacks must not publish, assign credentials to workers, or
   represent an unavailable validation as a failed test. Without these
-  settings the normal external launcher behavior is unchanged.
+  settings the normal external launcher behavior is unchanged. The record
+  callback accepts shared `:dependency_group` deferrals with their exact
+  members and interaction context. Defer the group without individual blame.
+
+  Set `:integration_window` to an IntegrationWindow policy without
+  `:max_batch` and register `delivery_window`. Delivery's existing batch size
+  supplies the cap. For ready inventory the request contains the exact
+  `scope`, `base`, and ordered `changesets` (id and commit). Reply with that
+  scope and base, status `ready`, `available_slots`, and the same ordered
+  changesets augmented with trusted `age_ms`, `urgent`, and `components`.
+  The launcher reads durable queue age and admission policy. The runtime
+  translates ages to the local monotonic clock.
+
+  Set `:speculation` to true and register `progress_speculation_plan`,
+  `progress_speculation_claim`, and `progress_speculation_validate`. The
+  plan request identifies the exact published candidate, scope, and inventory
+  limit. Echo those fields with status `projected`, `base` and `base_tree`
+  matching the predecessor's head and tree, `available_slots`, `eligible`
+  rows in the delivery_load shape and `completed` IDs. Only include admitted
+  successors whose retained commits descend from the projected base. Include
+  the predecessor's changes among the projected completed IDs. Keep those IDs
+  provisional. Normal admission checks the ready inventory against the
+  independently observed target before preparing. With adaptive scheduling, `delivery_window` also accepts those projected
+  identities and their exact base.
+
+  The speculative claim and validator receive the scope and exact prepared
+  candidate and echo both. The claim durably grants `dispatch` once per
+  scope and predecessor head (the candidate's base), recording the exact
+  proposed candidate. At grant, recheck that the same predecessor remains
+  the exact live pending PR on its original target base. Once claimed,
+  subsequent attempts return `claimed`, including after owner restart or an
+  uncertain reply. The validator executes locally only for that exact grant.
+  It returns status `passed` and an opaque `key` after checking the exact
+  detached checkout in a separate validation namespace. Keep all work under
+  the launcher deadline, including approved child commands. These operations
+  carry no publication, completion or failure-routing authority.
   """
   use Supervisor
 
   alias SymphonyElixir.{DeliveryBoot, DeliveryLoop, OperatorDeliveryAdapters, OperatorProgressAdapters}
   alias SymphonyElixir.GitHub.{OperatorBatchProgress, OperatorPublication}
+  alias SymphonyElixir.IntegrationWindow
   alias SymphonyElixir.{OperatorStaleRecovery, ReleaseMergeJournal, TrustedAdapterCommand}
+
+  @speculation_ops ~w(progress_speculation_plan progress_speculation_claim progress_speculation_validate)
 
   @doc "Build no default child. Refuse two active delivery drivers."
   @spec child_specs(term(), [Supervisor.child_spec()]) :: {:ok, [Supervisor.child_spec()]} | {:error, atom()}
@@ -105,28 +143,166 @@ defmodule SymphonyElixir.OperatorDeliveryRuntime do
 
     case request(config, "progress_next", %{"scope" => exact}) do
       {:ok, %{"scope" => ^exact, "status" => "idle"} = reply} when map_size(reply) == 2 ->
-        delivery.load.(scope, limit)
+        load_ready(config, scope, delivery.load.(scope, limit))
 
       {:ok, %{"scope" => ^exact, "status" => "ready", "candidate" => json} = reply} when map_size(reply) == 3 ->
-        advance_candidate(config, journal, progress, scope, json)
+        advance_candidate(config, journal, progress, scope, json, limit)
 
       _ ->
         {:error, :progress_unverified}
     end
   end
 
-  defp advance_candidate(config, journal, progress, scope, json) do
+  defp load_ready(config, scope, {:ready, %{base: base, eligible: [_ | _]} = summary}) do
+    with {:ok, summary} <- with_window(config, scope, summary),
+         :ok <- ready_base(config, scope, base) do
+      {:ready, summary}
+    end
+  end
+
+  defp load_ready(_config, _scope, result), do: result
+
+  defp ready_base(%{speculation: true} = config, %{repository: repo, target: target}, base) do
+    case config.candidate_ref.base.(repo, target) do
+      {:ok, ^base} -> :ok
+      _ -> {:error, :ready_base_unverified}
+    end
+  catch
+    _, _ -> {:error, :ready_base_unverified}
+  end
+
+  defp ready_base(_config, _scope, _base), do: :ok
+
+  defp with_window(%{integration_window: policy} = config, scope, %{base: base, eligible: [_ | _] = rows} = summary)
+       when is_map(policy) do
+    exact = wire_scope(scope)
+    changes = Enum.map(rows, &%{"id" => &1.id, "commit" => &1.commit})
+    params = %{"scope" => exact, "base" => base, "changesets" => changes}
+
+    with {:ok, %{"scope" => ^exact, "base" => ^base, "status" => "ready", "available_slots" => slots, "changesets" => metadata} = reply}
+         when map_size(reply) == 5 and is_integer(slots) and slots >= 0 and length(metadata) == length(rows) <-
+           scheduling_request(config, "delivery_window", params),
+         now = System.monotonic_time(:millisecond),
+         enriched = Enum.zip_with(rows, metadata, &window_change(&1, &2, now)),
+         true <- Enum.all?(enriched, &is_map/1) do
+      {:ok, summary |> Map.put(:available_slots, slots) |> Map.put(:eligible, enriched)}
+    else
+      _ -> {:error, :window_inventory_unverified}
+    end
+  end
+
+  defp with_window(_config, _scope, summary), do: {:ok, summary}
+
+  defp window_change(%{id: id, commit: commit} = row, metadata, now) do
+    case metadata do
+      %{"id" => ^id, "commit" => ^commit, "age_ms" => age, "urgent" => urgent, "components" => components}
+      when map_size(metadata) == 5 and is_integer(age) and age >= 0 and is_boolean(urgent) and is_list(components) ->
+        Map.merge(row, %{queued_at_ms: now - age, urgent: urgent, components: components})
+
+      _ ->
+        :error
+    end
+  end
+
+  defp advance_candidate(config, journal, progress, scope, json, limit) do
     case decode_candidate(scope, json) do
-      {:ok, candidate} -> progress_candidate(config, journal, progress, scope, json, candidate)
+      {:ok, candidate} -> progress_candidate(config, journal, progress, candidate, json, limit)
       _ -> {:error, :pending_progress}
     end
   end
 
-  defp progress_candidate(config, journal, progress, scope, json, candidate) do
+  defp progress_candidate(config, journal, progress, candidate, json, limit) do
+    scope = Map.take(candidate, [:repository, :target])
+
     case OperatorBatchProgress.tick(config.settings, candidate, journal, progress) do
-      {:ok, {:merged, commit}} -> finish(config, scope, json, commit)
-      {:hold, :stale_candidate} -> recover_stale(config, journal, progress, scope, json, candidate)
+      {:ok, {:merged, commit}} ->
+        finish(config, scope, json, commit)
+
+      {:hold, :stale_candidate} ->
+        recover_stale(config, journal, progress, scope, json, candidate)
+
+      {:ok, :ready} ->
+        project_pending(config, journal, candidate, json, limit)
+
+      {:hold, reason} when reason in [:admission_unverified, :review_unverified_or_merge_not_authorized] ->
+        project_pending(config, journal, candidate, json, limit)
+
+      _ ->
+        {:error, :pending_progress}
+    end
+  end
+
+  defp project_pending(%{speculation: true} = config, journal, candidate, json, limit) do
+    predecessor = Map.take(candidate, [:base, :head, :tree])
+    {:speculative, predecessor, fn -> project_inventory(config, journal, candidate, json, limit) end}
+  end
+
+  defp project_pending(_, _, _, _, _), do: {:error, :pending_progress}
+
+  defp project_inventory(config, journal, candidate, json, limit) do
+    %{repository: repo, base: base, head: head, tree: tree} = candidate
+    scope = Map.take(candidate, [:repository, :target])
+    merge = Map.put(candidate, :mode, :merge)
+
+    with {:ok, :unclaimed} <- ReleaseMergeJournal.lookup(journal, merge),
+         {:ok, %{head: ^base, tree: actual_tree}} <- config.candidate_ref.commit.(repo, base),
+         true <- sha?(actual_tree),
+         {:ok, summary} <- projection(config, candidate, json, limit),
+         {:ok, summary} <- with_window(config, scope, summary),
+         :ok <- ready_base(config, scope, base),
+         {:ok, :unclaimed} <- ReleaseMergeJournal.lookup(journal, merge) do
+      actual = %{head: base, tree: actual_tree}
+      predecessor = %{base: actual, candidate: %{head: head, tree: tree}}
+      {:ok, Map.merge(summary, %{actual_base: actual, predecessor: predecessor})}
+    else
       _ -> {:error, :pending_progress}
+    end
+  catch
+    _, _ -> {:error, :pending_progress}
+  end
+
+  defp projection(config, %{head: head, tree: tree} = candidate, json, limit) do
+    params = %{"scope" => wire_scope(candidate), "candidate" => json, "limit" => limit}
+
+    with {:ok, reply} <- scheduling_request(config, "progress_speculation_plan", params),
+         {^params, details} <- Map.split(reply, Map.keys(params)),
+         %{"status" => "projected", "base" => ^head, "base_tree" => ^tree, "available_slots" => slots, "eligible" => rows, "completed" => done}
+         when map_size(details) == 6 and length(rows) <= limit and length(done) <= 2048 <- details,
+         true <- is_integer(slots) and slots >= 0,
+         changes = Enum.map(rows, &projected_change/1),
+         true <- Enum.all?(changes, &is_map/1) and Enum.uniq_by(changes, & &1.commit) == changes do
+      {:ok, %{base: head, base_tree: tree, eligible: changes, completed: MapSet.new(done), available_slots: slots}}
+    else
+      _ -> {:error, :projection_unverified}
+    end
+  end
+
+  defp projected_change(%{"id" => id, "commit" => commit, "paths" => paths, "dependencies" => deps, "priority" => priority} = row)
+       when map_size(row) == 5 and priority in -1000..1000 and length(paths) <= 2048 and length(deps) <= 128 do
+    if sha?(commit), do: %{id: id, commit: commit, paths: paths, dependencies: deps, priority: priority}, else: :error
+  end
+
+  defp projected_change(_), do: :error
+
+  defp validate_speculation(config, scope, candidate) do
+    wire = Map.new(candidate, fn {key, value} -> {Atom.to_string(key), value} end)
+    params = %{"scope" => wire_scope(scope), "candidate" => wire}
+    dispatch = Map.put(params, "status", "dispatch")
+    claimed = Map.put(params, "status", "claimed")
+
+    case scheduling_request(config, "progress_speculation_claim", params) do
+      {:ok, ^dispatch} -> check_speculation(config, scope, candidate, params)
+      {:ok, ^claimed} -> {:wait, :already_claimed}
+      _ -> {:error, :speculation_unverified}
+    end
+  end
+
+  defp check_speculation(config, scope, candidate, params) do
+    with {:ok, %{"key" => key} = reply} <- scheduling_request(config, "progress_speculation_validate", params),
+         true <- reply == Map.merge(params, %{"status" => "passed", "key" => key}) do
+      {:ok, %{snapshot: Map.merge(scope, Map.take(candidate, [:base, :head, :tree])), outcome: :passed, key: key}}
+    else
+      _ -> {:error, :speculation_unverified}
     end
   end
 
@@ -174,14 +350,33 @@ defmodule SymphonyElixir.OperatorDeliveryRuntime do
     _, _ -> {:error, :progress_unverified}
   end
 
+  defp scheduling_request(config, operation, params) do
+    # Keep the guarded command's timeout owner alive if the enclosing tick dies.
+    tag = make_ref()
+    {pid, monitor} = spawn_monitor(fn -> exit({tag, request(config, operation, params)}) end)
+
+    receive do
+      {:DOWN, ^monitor, :process, ^pid, {^tag, result}} -> result
+      {:DOWN, ^monitor, :process, ^pid, _} -> {:error, :scheduling_unverified}
+    end
+  end
+
   defp wire_scope(%{repository: repo, target: target}), do: %{"repository" => repo, "target" => target}
 
   defp build(config, publisher) do
     with {:ok, delivery} <- OperatorDeliveryAdapters.build(Map.put(config.settings, :publication, publisher), config.command, command(config)),
          {:ok, progress} <- OperatorProgressAdapters.build(config.settings, config.command, command(config)),
          {:ok, delivery} <- bind_isolation(config, delivery) do
-      {:ok, {delivery, progress}}
+      {:ok, {bind_scheduling(config, delivery), progress}}
     end
+  end
+
+  defp bind_scheduling(config, delivery) do
+    delivery = Map.merge(delivery, Map.take(config, [:integration_window]))
+
+    if Map.get(config, :speculation) == true,
+      do: Map.put(delivery, :validate_speculative, &validate_speculation(config, &1, &2)),
+      else: delivery
   end
 
   defp bind_isolation(
@@ -228,7 +423,7 @@ defmodule SymphonyElixir.OperatorDeliveryRuntime do
        )
        when is_binary(context) and is_map(delivery) and is_list(operations) and is_map(ref) do
     valid_check?(context) and journals?(draft, merge) and candidate_ref?(ref) and
-      operations?(operations) and loop_valid?(config)
+      operations?(operations) and scheduling?(config, operations) and loop_valid?(config)
   end
 
   defp valid?(_), do: false
@@ -237,6 +432,22 @@ defmodule SymphonyElixir.OperatorDeliveryRuntime do
     paired = Enum.count(~w(progress_rebase_plan progress_requeue), &(&1 in operations)) in [0, 2]
     "progress_next" in operations and "progress_finish" in operations and paired
   end
+
+  defp scheduling?(config, operations) do
+    window?(Map.get(config, :integration_window), Map.get(config.delivery, :batch_size), operations) and
+      speculation?(Map.get(config, :speculation, false), operations)
+  end
+
+  defp window?(nil, _limit, _operations), do: true
+
+  defp window?(policy, limit, operations) when is_map(policy),
+    do: "delivery_window" in operations and IntegrationWindow.valid_policy?(Map.put(policy, :max_batch, limit))
+
+  defp window?(_, _, _), do: false
+
+  defp speculation?(false, _operations), do: true
+  defp speculation?(true, operations), do: Enum.all?(@speculation_ops, &(&1 in operations))
+  defp speculation?(_, _), do: false
 
   defp loop_valid?(config) do
     with {:ok, {callbacks, _}} <- build(config, self()),
@@ -250,6 +461,8 @@ defmodule SymphonyElixir.OperatorDeliveryRuntime do
   defp valid_check?(context), do: String.valid?(context) and String.trim(context) != ""
 
   defp journals?(draft, merge), do: path?(draft) and path?(merge) and Path.expand(draft) != Path.expand(merge)
+
+  defp sha?(value), do: is_binary(value) and Regex.match?(~r/\A[0-9a-f]{40}\z/, value)
 
   defp path?(path), do: is_binary(path) and String.starts_with?(path, "/") and not String.contains?(path, <<0>>)
 

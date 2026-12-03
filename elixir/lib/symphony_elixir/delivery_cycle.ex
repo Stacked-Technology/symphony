@@ -51,19 +51,24 @@ defmodule SymphonyElixir.DeliveryCycle do
         }
   @type intent :: %{id: String.t(), candidate: candidate(), validation_key: String.t()}
   @type verdict :: {:accepted, String.t()} | :stale | :rejected | :unknown
+  @type speculative_verdict :: {:ok, map()} | {:wait, :already_claimed} | {:error, term()}
+  @type predecessor_identity :: %{base: String.t(), head: String.t(), tree: String.t()}
+  @type projection :: {:speculative, predecessor_identity(), (-> {:ok, map()} | {:error, term()})}
+  @type speculation_request :: IntegrationWindow.speculation() | {:skip_projection, predecessor_identity()}
   @type isolation :: %{
           max_validations: 3..64,
           evidence: (scope(), candidate() ->
-                       {:ok, [BatchFailureRouting.submission()], map()} | {:error, term()}),
+                       {:ok, [BatchFailureRouting.submission()], map() | (String.t() -> String.t() | nil)}
+                       | {:error, term()}),
           validate: (scope(), candidate(), :probe | :final -> {:ok, map()} | {:failed, map()} | {:error, term()}),
           record: (scope(), candidate(), [map()] -> :ok | {:error, term()})
         }
   @type adapters :: %{
           optional(:failure_isolation) => isolation(),
           optional(:integration_window) => map(),
-          optional(:validate_speculative) => (scope(), candidate() -> {:ok, map()} | {:error, term()}),
+          optional(:validate_speculative) => (scope(), candidate() -> speculative_verdict()),
           load: (scope(), pos_integer() ->
-                   {:ready, map()} | {:pending, intent()} | {:speculative, map()} | {:error, term()}),
+                   {:ready, map()} | {:pending, intent()} | {:speculative, map()} | projection() | {:error, term()}),
           prepare: (scope(), String.t(), [String.t()] -> {:ok, candidate()} | {:error, term()}),
           validate: (scope(), candidate() -> {:ok, map()} | {:failed, [map()]} | {:isolate, map()} | {:error, term()}),
           record_failures: (scope(), candidate(), [map()] -> :ok | {:error, term()}),
@@ -100,13 +105,15 @@ defmodule SymphonyElixir.DeliveryCycle do
   failure snapshot counts toward the cap, and the last slot is reserved for
   a fresh receipt on the exact passing combination. The isolation `record`
   adapter must durably record exact routes before publication and leave the
-  passing work queued if claiming or publishing fails.
+  passing work queued if claiming or publishing fails. Selected prerequisites
+  run in the same isolation group. Defer a failing group together using the
+  routing adapter's shared evidence.
   """
   @spec tick(settings(), adapters()) :: result()
-  def tick(settings, adapters), do: tick(settings, adapters, fn _ -> false end)
+  def tick(settings, adapters), do: tick(settings, adapters, &match?({:skip_projection, _}, &1))
 
   @doc false
-  @spec tick(settings(), adapters(), (IntegrationWindow.speculation() -> boolean())) :: result()
+  @spec tick(settings(), adapters(), (speculation_request() -> boolean())) :: result()
   def tick(%{mode: :traditional_pr}, _adapters, _admit_speculation), do: :disabled
 
   def tick(%{mode: mode, scope: %{repository: repo, target: target} = scope, batch_size: limit}, adapters, admit_speculation)
@@ -122,10 +129,20 @@ defmodule SymphonyElixir.DeliveryCycle do
 
   defp load(scope, limit, adapters, admit_speculation) do
     case adapters.load.(scope, @max_inventory) do
-      {:pending, intent} -> reconcile(scope, intent, adapters)
-      {:ready, summary} -> advance(scope, summary, limit, adapters)
-      {:speculative, summary} -> speculate(scope, summary, limit, adapters, admit_speculation)
-      _ -> {:held, :state_unavailable}
+      {:pending, intent} ->
+        reconcile(scope, intent, adapters)
+
+      {:ready, summary} ->
+        advance(scope, summary, limit, adapters)
+
+      {:speculative, summary} ->
+        speculate(scope, summary, limit, adapters, admit_speculation)
+
+      {:speculative, predecessor, project} when is_function(project, 0) ->
+        load_projection(scope, predecessor, project, limit, adapters, admit_speculation)
+
+      _ ->
+        {:held, :state_unavailable}
     end
   end
 
@@ -168,6 +185,23 @@ defmodule SymphonyElixir.DeliveryCycle do
 
   defp select_window(_, _, _, _), do: {:held, :invalid_integration_window}
 
+  defp load_projection(scope, %{base: base, head: head, tree: tree} = predecessor, project, limit, adapters, admit)
+       when is_function(:erlang.map_get(:validate_speculative, adapters), 2) do
+    if admit.({:skip_projection, predecessor}) do
+      {:waiting, :predecessor}
+    else
+      case project.() do
+        {:ok, %{base: ^head, base_tree: ^tree, actual_base: %{head: ^base}} = summary} ->
+          speculate(scope, summary, limit, adapters, admit)
+
+        _ ->
+          {:held, :speculation_unverified}
+      end
+    end
+  end
+
+  defp load_projection(_, _, _, _, _, _), do: {:held, :speculation_unverified}
+
   defp speculate(scope, summary, limit, %{validate_speculative: validate} = adapters, admit)
        when is_function(validate, 2) do
     policy = Map.get(adapters, :integration_window)
@@ -200,6 +234,7 @@ defmodule SymphonyElixir.DeliveryCycle do
          {:ok, _} <- receipt_key(receipt, scope, candidate) do
       :speculative_validation_passed
     else
+      {:wait, :already_claimed} -> {:waiting, :predecessor}
       _ -> {:held, :speculative_validation_unconfirmed}
     end
   end
@@ -235,10 +270,10 @@ defmodule SymphonyElixir.DeliveryCycle do
   defp handle_validation({:isolate, failure}, scope, candidate, selected, adapters) do
     with %{failure_isolation: isolation} <- adapters,
          {:error, reason} <- attempt_verdict({:failed, failure}, scope, candidate),
-         true <- independent?(selected),
+         {:ok, dependency_arg} <- isolation_dependencies(selected),
          {:ok, submissions, logs} <- isolation.evidence.(scope, candidate),
-         true <- exact_submissions?(submissions, selected) do
-      isolate(scope, candidate, selected, {submissions, logs}, reason, adapters)
+         true <- exact_submissions?(submissions, selected) and supported_logs?(logs) do
+      isolate(scope, candidate, selected, {submissions, logs, dependency_arg}, reason, adapters)
     else
       _ -> {:held, :isolation_unverified}
     end
@@ -258,7 +293,7 @@ defmodule SymphonyElixir.DeliveryCycle do
 
   defp handle_validation(_, _, _, _, _), do: {:held, :validation_unconfirmed}
 
-  defp isolate(scope, candidate, selected, {submissions, logs}, reason, adapters) do
+  defp isolate(scope, candidate, selected, {submissions, logs, dependency_arg}, reason, adapters) do
     isolation = adapters.failure_isolation
     ordered = Enum.map(selected, & &1.id)
     commits = Map.new(selected, &{&1.id, &1.commit})
@@ -275,12 +310,12 @@ defmodule SymphonyElixir.DeliveryCycle do
 
     result =
       try do
-        BatchIsolation.run(ordered, validator, isolation.max_validations - 1)
+        apply(BatchIsolation, :run, [ordered, validator, isolation.max_validations - 1 | dependency_arg])
       after
         :ets.delete(probes)
       end
 
-    case BatchFailureRouting.route(submissions, result, logs) do
+    case apply(BatchFailureRouting, :route, [submissions, result, logs | dependency_arg]) do
       {:ok, %{release: [_ | _] = ids, routes: [_ | _] = routes}} ->
         retained = Enum.map(ids, &Map.fetch!(commits, &1))
         finish_isolation(scope, candidate, retained, routes, adapters)
@@ -353,10 +388,30 @@ defmodule SymphonyElixir.DeliveryCycle do
 
   defp snapshot(scope, candidate), do: Map.merge(scope, Map.take(candidate, [:base, :head, :tree]))
 
-  defp independent?(selected) do
+  defp isolation_dependencies(selected) do
     ids = MapSet.new(selected, & &1.id)
-    not Enum.any?(selected, fn change -> Enum.any?(change.dependencies, &MapSet.member?(ids, &1)) end)
+
+    dependencies =
+      for change <- selected,
+          prerequisites = Enum.filter(change.dependencies, &MapSet.member?(ids, &1)),
+          prerequisites != [],
+          into: %{},
+          do: {change.id, prerequisites}
+
+    cond do
+      map_size(dependencies) == 0 -> {:ok, []}
+      grouped_isolation?() -> {:ok, [dependencies]}
+      true -> :error
+    end
   end
+
+  defp grouped_isolation? do
+    # Both grouped APIs must be deployed together to preserve matching route evidence.
+    Code.ensure_loaded?(BatchIsolation) and function_exported?(BatchIsolation, :run, 4) and
+      Code.ensure_loaded?(BatchFailureRouting) and function_exported?(BatchFailureRouting, :route, 4)
+  end
+
+  defp supported_logs?(logs), do: is_map(logs) or (is_function(logs, 1) and grouped_isolation?())
 
   defp exact_submissions?(submissions, selected) when is_list(submissions) do
     Enum.map(selected, & &1.id) == for(%{changeset: id} <- submissions, do: id) and

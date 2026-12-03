@@ -38,6 +38,17 @@ defmodule SymphonyElixir.DeliveryCycleTest do
     refute_received {:reconcile, _, _}
   end
 
+  test "a direct tick leaves deferred speculation to the supervised owner" do
+    predecessor = %{base: @base, head: @head, tree: @tree}
+    deferred = {:speculative, predecessor, fn -> flunk("fetched a projection without an owner") end}
+
+    callbacks =
+      adapters(load: deferred)
+      |> Map.put(:validate_speculative, fn _, _ -> flunk("dispatched without an owner") end)
+
+    assert {:waiting, :predecessor} = DeliveryCycle.tick(@settings, callbacks)
+  end
+
   test "a lost response is reconciled read-only and never re-published on the next tick" do
     assert {:held, :publication_unconfirmed} = DeliveryCycle.tick(@settings, adapters(publish: :unknown))
     assert_received {:prepare, @scope, @base, [@commit_a, @commit_b]}
@@ -179,7 +190,7 @@ defmodule SymphonyElixir.DeliveryCycleTest do
              DeliveryCycle.tick(@settings, isolated_adapters(result: :all_fail, record: {:error, :unavailable}))
   end
 
-  test "unproven isolation, dependency-sensitive failures and exhausted budget never blame a worker" do
+  test "unproven isolation and exhausted budget never blame a worker" do
     isolated = isolated_adapters()
     assert {:held, :isolation_unverified} = DeliveryCycle.tick(@settings, Map.delete(isolated, :failure_isolation))
     invalid = %{isolated | failure_isolation: :not_configured}

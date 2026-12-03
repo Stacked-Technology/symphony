@@ -33,6 +33,22 @@ defmodule SymphonyElixir.IntegrationWindow do
   @type predecessor :: %{base: snapshot(), candidate: snapshot()}
   @type speculation :: %{actual_base: snapshot(), target: snapshot(), release_evidence: false}
 
+  @doc false
+  @spec valid_policy?(term()) :: boolean()
+  def valid_policy?(%{
+        max_batch: size,
+        max_wait_ms: wait,
+        budget: budget,
+        default_cost: default,
+        component_costs: costs
+      }) do
+    is_integer(size) and size > 0 and nonnegative?(wait) and nonnegative?(budget) and
+      cost?(default) and is_map(costs) and not is_struct(costs) and
+      Enum.all?(costs, fn {label, cost} -> label?(label) and cost?(cost) end)
+  end
+
+  def valid_policy?(_), do: false
+
   @spec decide([change()], policy(), availability()) :: window()
   def decide(changes, policy, %{now_ms: now, available_slots: slots})
       when is_list(changes) and is_integer(now) and is_integer(slots) and slots >= 0 do
@@ -134,19 +150,6 @@ defmodule SymphonyElixir.IntegrationWindow do
       end
     end)
   end
-
-  defp valid_policy?(%{
-         max_batch: size,
-         max_wait_ms: wait,
-         budget: budget,
-         default_cost: default,
-         component_costs: costs
-       }) do
-    is_integer(size) and size > 0 and nonnegative?(wait) and nonnegative?(budget) and
-      cost?(default) and is_map(costs) and Enum.all?(costs, fn {label, cost} -> label?(label) and cost?(cost) end)
-  end
-
-  defp valid_policy?(_), do: false
 
   defp valid_changes?(changes, now) do
     Enum.all?(changes, &change?(&1, now)) and Enum.uniq_by(changes, & &1.id) == changes
