@@ -36,7 +36,9 @@ Omit the hook for the existing task-to-PR behavior. Symphony captures the hook
 at attempt startup and invokes it after a normally completed local agent run
 and before cleanup. Its current directory is the issue workspace, and
 `SYMPHONY_ISSUE_ID` and `SYMPHONY_ISSUE_IDENTIFIER` hold the exact tracker
-identity. SSH workers are not supported by this initial intake hook.
+identity. It runs through a non-login system shell with a clean environment
+and a fixed system PATH; use absolute paths for other operator-installed
+tools. SSH workers are not supported by this initial intake hook.
 
 A successful agent run is only a signal to inspect the workspace, not proof
 that the task or its validation is complete. The trusted executable must

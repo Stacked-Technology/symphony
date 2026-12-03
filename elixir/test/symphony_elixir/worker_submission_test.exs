@@ -48,6 +48,21 @@ defmodule SymphonyElixir.WorkerSubmissionTest do
     assert File.read!(events) == "issue-exact/T-41\ncleanup\n"
   end
 
+  test "submit hook cannot inherit coordinator secrets but ordinary cleanup still can", %{opts: opts, events: events} do
+    name = "COORDINATOR_TEST_SECRET"
+    previous = System.get_env(name)
+    on_exit(fn -> restore_env(name, previous) end)
+    System.put_env(name, "planted-coordinator-credential")
+
+    configure(opts,
+      hook_submit_changeset: ~S(test -z "${COORDINATOR_TEST_SECRET+x}" && printf 'isolated\n' >> events),
+      hook_after_run: ~S(test "$COORDINATOR_TEST_SECRET" = planted-coordinator-credential && printf 'cleanup\n' >> events)
+    )
+
+    assert :ok = run_issue()
+    assert File.read!(events) == "isolated\ncleanup\n"
+  end
+
   test "ordinary workflow and failed attempt never run intake; cleanup still runs", %{opts: opts, events: events} do
     configure(opts, [])
     assert :ok = run_issue()

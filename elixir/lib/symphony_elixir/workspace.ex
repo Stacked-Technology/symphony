@@ -239,8 +239,18 @@ defmodule SymphonyElixir.Workspace do
   def run_submit_changeset_hook(workspace, %{id: id, identifier: identifier} = issue, nil, hooks) do
     if valid_hook_identity?(id) and valid_hook_identity?(identifier) do
       with :ok <- validate_workspace_path(workspace, nil) do
-        env = [{"SYMPHONY_ISSUE_ID", id}, {"SYMPHONY_ISSUE_IDENTIFIER", identifier}]
-        run_local_hook(hooks.submit_changeset, workspace, issue_context(issue), "submit_changeset", hooks.timeout_ms, env)
+        args = [
+          "-i",
+          "PATH=/usr/bin:/bin",
+          "LANG=C",
+          "SYMPHONY_ISSUE_ID=" <> id,
+          "SYMPHONY_ISSUE_IDENTIFIER=" <> identifier,
+          "/bin/sh",
+          "-c",
+          hooks.submit_changeset
+        ]
+
+        run_local_hook({"/usr/bin/env", args}, workspace, issue_context(issue), "submit_changeset", hooks.timeout_ms)
       end
     else
       {:error, :missing_changeset_issue_identity}
@@ -419,7 +429,7 @@ defmodule SymphonyElixir.Workspace do
   defp ignore_hook_failure({:error, _reason}), do: :ok
 
   defp run_hook(command, workspace, issue_context, hook_name, nil) do
-    run_local_hook(command, workspace, issue_context, hook_name, Config.settings!().hooks.timeout_ms, [])
+    run_local_hook({"sh", ["-lc", command]}, workspace, issue_context, hook_name, Config.settings!().hooks.timeout_ms)
   end
 
   defp run_hook(command, workspace, issue_context, hook_name, worker_host) when is_binary(worker_host) do
@@ -439,12 +449,12 @@ defmodule SymphonyElixir.Workspace do
     end
   end
 
-  defp run_local_hook(command, workspace, issue_context, hook_name, timeout_ms, env) do
+  defp run_local_hook({executable, args}, workspace, issue_context, hook_name, timeout_ms) do
     Logger.info("Running workspace hook hook=#{hook_name} #{issue_log_context(issue_context)} workspace=#{workspace} worker_host=local")
 
     task =
       Task.async(fn ->
-        System.cmd("sh", ["-lc", command], cd: workspace, stderr_to_stdout: true, env: env)
+        System.cmd(executable, args, cd: workspace, stderr_to_stdout: true)
       end)
 
     case Task.yield(task, timeout_ms) do
