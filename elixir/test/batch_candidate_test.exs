@@ -245,6 +245,7 @@ two.txt"
     {:ok, original} = BatchCandidate.prepare(dir, base, [a, b], @identity)
 
     for bad <- [
+          %{original | base: String.duplicate("e", 40)},
           %{original | tree: String.duplicate("e", 40)},
           %{original | changesets: [b, a]},
           %{original | changesets: [b]},
@@ -264,6 +265,56 @@ two.txt"
     assert {:error, :target_not_descendant} = BatchCandidate.rebase(dir, original, redirected, @identity)
     git(dir, ["config", "merge.custom.driver", "false"])
     assert {:error, :git_unavailable} = BatchCandidate.rebase(dir, original, target, @identity)
+  end
+
+  @tag :tmp_dir
+  test "unavailable Git proofs and writes hold rather than asserting a task conflict", %{tmp_dir: dir} do
+    base = init(dir)
+    original_commit = change(dir, "one", base, "one.txt", "one")
+    target = change(dir, "target", base, "target.txt", "new")
+    assert {:ok, original} = BatchCandidate.prepare(dir, base, [original_commit], @identity)
+    assert {:ok, %{rebased: [%{commit: replacement}]}} = BatchCandidate.rebase(dir, original, target, @identity)
+    before = snapshot(dir)
+
+    for failed_command <- [
+          "merge-base --is-ancestor #{base} #{target}",
+          "merge-base --is-ancestor #{original_commit} #{target}",
+          "rev-list --max-count=4097 #{original_commit} ^#{target}",
+          "merge-tree --write-tree #{target} #{original_commit}",
+          "merge-tree --write-tree #{target} #{replacement}"
+        ] do
+      with_git_failure(dir, failed_command, fn ->
+        assert {:error, :git_unavailable} = BatchCandidate.rebase(dir, original, target, @identity)
+      end)
+    end
+
+    assert snapshot(dir) == before
+  end
+
+  defp with_git_failure(dir, command, test) do
+    git = System.find_executable("git")
+    path = System.fetch_env!("PATH")
+    bin = Path.join(Path.dirname(dir), Path.basename(dir) <> "-git-fault")
+    File.mkdir_p!(bin)
+    wrapper = Path.join(bin, "git")
+
+    File.write!(wrapper, """
+    #!/bin/sh
+    case "$*" in
+      *"#{command}"*) exit 128 ;;
+    esac
+    exec "#{git}" "$@"
+    """)
+
+    File.chmod!(wrapper, 0o700)
+    System.put_env("PATH", bin <> ":" <> path)
+
+    try do
+      test.()
+    after
+      System.put_env("PATH", path)
+      File.rm_rf!(bin)
+    end
   end
 
   defp init(directory) do
