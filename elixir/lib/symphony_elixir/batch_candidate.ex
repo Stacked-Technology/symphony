@@ -16,6 +16,54 @@ defmodule SymphonyElixir.BatchCandidate do
   @type failure ::
           :invalid_candidate_request | :missing_or_unbased_changeset | :git_unavailable | {:conflict, String.t()}
 
+  @type rebased :: %{
+          candidate: candidate() | nil,
+          rebased: [%{original: String.t(), commit: String.t()}],
+          conflicts: [String.t()],
+          already_integrated: [String.t()],
+          unchanged: [String.t()],
+          blocked: [%{original: String.t(), prerequisites: [String.t()]}],
+          interactions: [%{original: String.t(), with: [String.t()]}]
+        }
+  @type rebase_failure ::
+          :invalid_candidate_request
+          | :unverified_original_candidate
+          | :unverified_new_base
+          | :target_not_descendant
+          | :git_unavailable
+
+  @doc """
+  Rebuild an exact previously assembled candidate after the target advances.
+  Each retained replacement is an independent merge onto the exact new base
+  whose second parent is the original worker commit. Reconsolidation of those
+  replacements yields the returned candidate. No refs, index, or worktree are
+  updated. The caller must durably requeue the original task identities with
+  their corresponding replacement commits and validate the new candidate.
+
+  Return direct conflicts separately from interactions with another retained
+  changeset. A changeset containing another still-pending original changeset
+  is blocked rather than replaying its prerequisite under a different task.
+  `already_integrated` reports only original commit ancestry, not task
+  completion or absence of reverts. `unchanged` reports an equal merged tree,
+  not a publication receipt. Neither group is automatically replayed.
+  """
+  @spec rebase(String.t(), candidate(), String.t(), identity()) :: {:ok, rebased()} | {:error, rebase_failure()}
+  def rebase(repository, %{base: base, head: head, tree: tree, changesets: changesets}, new_base, identity)
+      when length(changesets) in 1..32 do
+    with true <- valid_rebase_request?(repository, base, head, tree, changesets, new_base, identity),
+         :ok <- local_git_only(repository),
+         :ok <- verify_original(repository, base, head, tree, changesets),
+         {:ok, new_tree} <- new_target(repository, base, new_base),
+         {:ok, already} <- ancestral_changes(repository, new_base, changesets) do
+      reconsolidate(repository, new_base, new_tree, changesets, already, identity)
+    else
+      false -> {:error, :invalid_candidate_request}
+      {:error, _} = error -> error
+    end
+  end
+
+  def rebase(_, _, _, _), do: {:error, :invalid_candidate_request}
+
   @doc """
   Build one candidate from the exact base and ordered full commit IDs. Each
   changeset must descend from the supplied base. A conflict returns no
@@ -39,6 +87,175 @@ defmodule SymphonyElixir.BatchCandidate do
   end
 
   def prepare(_, _, _, _), do: {:error, :invalid_candidate_request}
+
+  defp valid_rebase_request?(repository, base, head, tree, changesets, new_base, identity) do
+    new_base != base and head != base and Enum.all?([head, tree, new_base], &oid?/1) and
+      valid_request?(repository, base, changesets, identity) == true
+  end
+
+  defp verify_original(repository, base, head, tree, changesets) do
+    verified =
+      exact_commit?(repository, base) and
+        Enum.all?(changesets, &based_change?(repository, base, &1)) and
+        commit_tree(repository, head) == {:ok, tree} and
+        lineage?(repository, head, Enum.reverse(changesets), base)
+
+    if verified, do: :ok, else: {:error, :unverified_original_candidate}
+  end
+
+  defp lineage?(_repository, base, [], base), do: true
+  defp lineage?(_repository, _other, [], _base), do: false
+
+  defp lineage?(repository, head, [original | rest], base) do
+    with {output, 0} <- git(repository, ["rev-list", "--parents", "-n", "1", head]),
+         [^head, previous, ^original] <- String.split(output),
+         true <- oid?(previous) do
+      lineage?(repository, previous, rest, base)
+    else
+      _ -> false
+    end
+  end
+
+  defp new_target(repository, original_base, new_base) do
+    case commit_tree(repository, new_base) do
+      {:ok, tree} ->
+        case ancestor(repository, original_base, new_base) do
+          :ancestor -> {:ok, tree}
+          :unrelated -> {:error, :target_not_descendant}
+          {:error, _} = error -> error
+        end
+
+      :error ->
+        {:error, :unverified_new_base}
+    end
+  end
+
+  defp commit_tree(repository, commit) do
+    with true <- exact_commit?(repository, commit),
+         {output, 0} <- git(repository, ["rev-parse", commit <> "^{tree}"]),
+         tree = String.trim(output),
+         true <- oid?(tree) and git(repository, ["cat-file", "-t", tree]) == {"tree
+", 0} do
+      {:ok, tree}
+    else
+      _ -> :error
+    end
+  end
+
+  defp ancestor(repository, base, head) do
+    case git(repository, ["merge-base", "--is-ancestor", base, head]) do
+      {_, 0} -> :ancestor
+      {_, 1} -> :unrelated
+      _ -> {:error, :git_unavailable}
+    end
+  end
+
+  defp ancestral_changes(repository, head, changesets) do
+    result =
+      Enum.reduce_while(changesets, [], fn original, matched ->
+        case ancestor(repository, original, head) do
+          :ancestor -> {:cont, [original | matched]}
+          :unrelated -> {:cont, matched}
+          {:error, _} = error -> {:halt, error}
+        end
+      end)
+
+    case result do
+      {:error, _} = error -> error
+      originals -> {:ok, Enum.reverse(originals)}
+    end
+  end
+
+  defp reconsolidate(repository, base, tree, originals, already, identity) do
+    pending = originals -- already
+
+    initial = %{
+      head: base,
+      tree: tree,
+      rebased: [],
+      conflicts: [],
+      unchanged: [],
+      blocked: [],
+      interactions: []
+    }
+
+    policy = %{repository: repository, base: base, tree: tree, pending: pending, identity: identity}
+
+    result =
+      Enum.reduce_while(pending, initial, fn original, state ->
+        case rebase_change(policy, original, state) do
+          {:error, _} = error -> {:halt, error}
+          next -> {:cont, next}
+        end
+      end)
+
+    rebase_result(result, base, already)
+  end
+
+  defp rebase_change(policy, original, state) do
+    case pending_prerequisites(policy, original) do
+      {:ok, []} -> replay_change(policy, original, state)
+      {:ok, prereqs} -> %{state | blocked: [%{original: original, prerequisites: prereqs} | state.blocked]}
+      {:error, _} = error -> error
+    end
+  end
+
+  defp pending_prerequisites(%{repository: repo, base: base, pending: pending}, original) do
+    with {output, 0} <- git(repo, ["rev-list", "--max-count=4097", original, "^" <> base, "--"]),
+         [_ | _] = commits <- String.split(output),
+         true <- length(commits) <= 4096 and Enum.all?(commits, &oid?/1) do
+      ancestry = MapSet.new(commits)
+      {:ok, Enum.filter(pending, &(&1 != original and MapSet.member?(ancestry, &1)))}
+    else
+      _ -> {:error, :git_unavailable}
+    end
+  end
+
+  defp replay_change(%{repository: repo, base: base, tree: base_tree, identity: identity} = policy, original, state) do
+    case step(repo, base, original, identity) do
+      {:ok, _, ^base_tree} -> %{state | unchanged: [original | state.unchanged]}
+      {:ok, commit, _} -> consolidate_change(policy, %{original: original, commit: commit}, state)
+      {:error, {:conflict, ^original}} -> %{state | conflicts: [original | state.conflicts]}
+      {:error, _} = error -> error
+    end
+  end
+
+  defp consolidate_change(%{repository: repo, identity: identity}, pair, state) do
+    case step(repo, state.head, pair.commit, identity) do
+      {:ok, head, tree} ->
+        %{state | head: head, tree: tree, rebased: [pair | state.rebased]}
+
+      {:error, {:conflict, _}} ->
+        prefix = Enum.map(Enum.reverse(state.rebased), & &1.original)
+        %{state | interactions: [%{original: pair.original, with: prefix} | state.interactions]}
+
+      {:error, _} = error ->
+        error
+    end
+  end
+
+  defp rebase_result({:error, _} = error, _base, _already), do: error
+
+  defp rebase_result(state, base, already) do
+    rebased = Enum.reverse(state.rebased)
+    candidate = reassembled_candidate(state, base, rebased)
+
+    {:ok,
+     %{
+       candidate: candidate,
+       rebased: rebased,
+       already_integrated: already,
+       conflicts: Enum.reverse(state.conflicts),
+       unchanged: Enum.reverse(state.unchanged),
+       blocked: Enum.reverse(state.blocked),
+       interactions: Enum.reverse(state.interactions)
+     }}
+  end
+
+  defp reassembled_candidate(_state, _base, []), do: nil
+
+  defp reassembled_candidate(state, base, rebased),
+    do: %{base: base, head: state.head, tree: state.tree, changesets: Enum.map(rebased, & &1.commit)}
 
   defp valid_request?(repository, base, changesets, identity) do
     if is_binary(repository) and Path.type(repository) == :absolute and oid?(base) and
@@ -133,12 +350,14 @@ defmodule SymphonyElixir.BatchCandidate do
         "GIT_CONFIG_GLOBAL" => "/dev/null",
         "GIT_NO_LAZY_FETCH" => "1",
         "GIT_NO_REPLACE_OBJECTS" => "1",
+        "GIT_GRAFT_FILE" => "/dev/null",
         "GIT_TERMINAL_PROMPT" => "0",
         "GIT_ALLOW_PROTOCOL" => ""
       })
       |> Map.merge(environment)
 
     options = ["-C", repository, "-c", "core.hooksPath=/dev/null", "-c", "merge.renormalize=false"]
+    options = options ++ ["-c", "advice.graftFileDeprecated=false"]
     System.cmd("git", options ++ args, env: clean, stderr_to_stdout: true)
   rescue
     ErlangError -> {"", 128}
