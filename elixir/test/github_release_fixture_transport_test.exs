@@ -386,6 +386,44 @@ defmodule SymphonyElixir.GitHub.ReleasePublisher.FixtureTransportTest do
     assert Agent.get(ctx.wire, & &1.connections) == []
   end
 
+  test "operator transport uses the same pinned fixture and one-shot publication scope", ctx do
+    owner = self()
+    body = ReleasePublisher.fixture_body(@snapshot, @head_ref)
+
+    operator = fn method, path, data, budget ->
+      send(owner, {:operator_request, method, path, data, budget})
+
+      case {method, path, data} do
+        {:get, @ruleset_path, nil} -> {:ok, 200, ctx.ruleset}
+        {:get, @base_path, nil} -> raise "local CLI inaccessible"
+        {:post, @pulls, ^body} -> {:ok, 201, %{}}
+      end
+    end
+
+    opts = Keyword.merge(ctx.opts, credential_source: nil, operator_request: operator)
+    assert {:ok, context} = FixtureTransport.new(opts)
+    assert :ok = FixtureTransport.verify_fixture(context)
+    assert_received {:operator_request, :get, @ruleset_path, nil, rules_budget}
+    assert rules_budget in 1..4250
+
+    assert FixtureTransport.request(context, :get, @base_path, nil) == {:error, :http_unavailable}
+    assert_received {:operator_request, :get, @base_path, nil, read_budget}
+    assert read_budget in 1..1250
+
+    assert FixtureTransport.request(context, :post, @pulls, body) == {:error, :out_of_scope}
+
+    assert FixtureTransport.with_frozen_refs(context, @repo, @refs, fn ->
+             assert {:ok, 201, %{}} = FixtureTransport.request(context, :post, @pulls, body)
+             assert FixtureTransport.request(context, :post, @pulls, body) == {:error, :out_of_scope}
+             {:ok, @pr_url}
+           end) == {:ok, @pr_url}
+
+    assert_received {:operator_request, :get, @ruleset_path, nil, _}
+    assert_received {:operator_request, :post, @pulls, ^body, post_budget}
+    assert post_budget in 1..4250
+    refute_received {:operator_request, _, _, _, _}
+  end
+
   test "ruleset readback requires a separate already-authorized identity", ctx do
     for {credential, reason} <- [
           {{:error, :missing}, :ruleset_identity_unavailable},

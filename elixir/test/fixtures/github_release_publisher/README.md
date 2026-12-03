@@ -91,6 +91,29 @@ view omitted the bypass list. An HTTP status, timeout, or shape mismatch also
 leaves the proof unavailable. Preserve the existing fixture and grants if the
 preflight refuses.
 
+### Operator-owned GitHub CLI option
+
+A trusted runtime can opt into an existing signed-in local GitHub CLI account
+instead of an installation token. In this mode the PR author is the configured
+user. Before constructing the transport, verify the numeric identity with
+`gh api --hostname github.com /user`. Set `credential_source: nil` and supply
+`operator_request: fn method, path, body, remaining_ms -> ... end`. The
+callback should use the same GitHub CLI account, pass arguments without a shell,
+and return the status and decoded JSON. Do not print, copy, or extract the
+login credential. Set a bounded subprocess deadline, disable prompts, and
+clear token overrides if the workstation login is the intended identity.
+Keep the callback in a trusted coordinator, not in worker workspaces.
+
+This mode still verifies the exact ruleset, refs, source tree and admission
+receipt. It relies on the operator to keep ruleset administration separate;
+it does not claim a separate publishing identity. Record dispatched requests
+without logging credentials or response bodies. The command may be slower
+than the in-process REST transport: use a bounded caller timeout such as
+`ReleaseCoordinator.publish(coordinator, admission_key, candidate, tree, 12_000)`.
+If the outcome is uncertain, preserve the journal and reconcile; never retry
+with a second journal. The fixture remains publication-only and does not
+merge a target branch.
+
 Attach a local telemetry counter to
 `[:symphony_elixir, :github, :release_publisher, :post_attempt]` before the
 first call. The counter records dispatch attempts, including ambiguous

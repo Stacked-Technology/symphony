@@ -8,7 +8,11 @@ defmodule SymphonyElixir.GitHub.ReleasePublisher.FixtureTransport do
   identity must lack the authority to change the ruleset. The fixture
   administrator supplies the snapshot and ruleset ID independently and keeps
   the ruleset and refs in place throughout the proof and while any dispatched
-  POST could take effect, including after an ambiguous response.
+  POST could take effect, including after an ambiguous response. A trusted local operator may instead
+  supply an explicit `:operator_request` callback backed by a preverified
+  account and its local CLI. That opt-in model relies on the operator to keep
+  administrative actions separate and does not attest distinct identities.
+  The callback stays behind the same exact path, payload and ruleset checks.
   """
 
   @behaviour SymphonyElixir.GitHub.ReleasePublisher.Transport
@@ -23,7 +27,7 @@ defmodule SymphonyElixir.GitHub.ReleasePublisher.FixtureTransport do
   @scope {__MODULE__, :publication}
 
   @enforce_keys [:identity, :repository, :refs, :reads, :pulls, :body, :ruleset_id, :actor_id, :credential_source]
-  defstruct @enforce_keys ++ [wire: {Mint.HTTP, &Mint.HTTP.connect/4}]
+  defstruct @enforce_keys ++ [wire: {Mint.HTTP, &Mint.HTTP.connect/4}, operator_request: nil]
 
   @opaque t :: %__MODULE__{}
   @type credential_purpose :: :publication | :ruleset_readback
@@ -37,7 +41,8 @@ defmodule SymphonyElixir.GitHub.ReleasePublisher.FixtureTransport do
          true <- repository?(repo) and branch?(target) and branch?(namespace),
          true <- target != namespace and not String.starts_with?(target, namespace <> "/"),
          true <- Enum.all?([base, head, tree], &sha?/1),
-         true <- positive_integer?(ruleset_id) and positive_integer?(actor) and is_function(source, 1) do
+         true <- positive_integer?(ruleset_id) and positive_integer?(actor),
+         true <- transport_source?(source, opts[:operator_request]) do
       branch = namespace <> "/" <> head
       prefix = "/repos/" <> repo
       pulls = prefix <> "/pulls"
@@ -58,12 +63,15 @@ defmodule SymphonyElixir.GitHub.ReleasePublisher.FixtureTransport do
          body: ReleasePublisher.fixture_body(snapshot, branch),
          ruleset_id: ruleset_id,
          actor_id: actor,
-         credential_source: source
+         credential_source: source,
+         operator_request: opts[:operator_request]
        }}
     else
       _ -> {:error, :invalid_fixture_options}
     end
   end
+
+  defp transport_source?(source, operator), do: is_function(source, 1) or is_function(operator, 4)
 
   @doc """
   Read back the configured ruleset and return a sanitized reason if it cannot
@@ -72,7 +80,7 @@ defmodule SymphonyElixir.GitHub.ReleasePublisher.FixtureTransport do
   used only for the single configured ruleset endpoint.
   """
   @spec verify_fixture(t()) :: :ok | {:error, term()}
-  def verify_fixture(context), do: verify_ruleset(context, now() + @publication_ms)
+  def verify_fixture(context), do: verify_ruleset(context, now() + publication_budget(context))
 
   @impl true
   def request(context, :get, path, nil) do
@@ -98,7 +106,7 @@ defmodule SymphonyElixir.GitHub.ReleasePublisher.FixtureTransport do
 
   @impl true
   def with_frozen_refs(%__MODULE__{repository: repo, refs: refs} = context, repo, refs, callback) do
-    deadline = now() + @publication_ms
+    deadline = now() + publication_budget(context)
 
     with nil <- Process.get(@scope),
          :ok <- verify_ruleset(context, deadline),
@@ -120,9 +128,14 @@ defmodule SymphonyElixir.GitHub.ReleasePublisher.FixtureTransport do
   defp read_deadline(context) do
     case Process.get(@scope) do
       {id, deadline, _post_state} when id == context.identity -> deadline
-      _ -> now() + @read_ms
+      _ -> now() + read_budget(context)
     end
   end
+
+  defp read_budget(%{operator_request: request}) when is_function(request, 4), do: 1_250
+  defp read_budget(_context), do: @read_ms
+  defp publication_budget(%{operator_request: request}) when is_function(request, 4), do: 4_250
+  defp publication_budget(_context), do: @publication_ms
 
   defp verify_ruleset(context, deadline) do
     path = "/repos/#{context.repository}/rulesets/#{context.ruleset_id}"
@@ -206,6 +219,13 @@ defmodule SymphonyElixir.GitHub.ReleasePublisher.FixtureTransport do
         Task.shutdown(task, :brutal_kill)
         {:error, :deadline}
     end
+  end
+
+  defp authenticated_request(%{operator_request: request}, method, path, body, deadline, _purpose)
+       when is_function(request, 4) do
+    request.(method, path, body, max(deadline - now(), 0))
+  catch
+    _, _ -> {:error, :http_unavailable}
   end
 
   defp authenticated_request(context, method, path, body, deadline, purpose) do
