@@ -27,6 +27,8 @@ defmodule SymphonyElixir.GitHub.OperatorCli do
   @doc """
   Start an operator-only client with `:repository`, `:target`, `:number`,
   `:head`, and an absolute `:gh_path`. `:allow_merge` defaults to false.
+  `:mode` defaults to `:squash`. In `:merge`, also supply the exact `:base`
+  SHA; the only additional read is that base and head's capped compare.
   `:timeout_ms` bounds each network call and defaults to 5 seconds.
   """
   @spec start_link(keyword()) :: GenServer.on_start()
@@ -45,7 +47,8 @@ defmodule SymphonyElixir.GitHub.OperatorCli do
          true <- path?(home),
          ms when is_integer(ms) and ms in 1..30_000 <- opts[:timeout_ms] || 5_000,
          runner when is_function(runner, 3) <- opts[:runner] || (&run_port/3),
-         allow when is_boolean(allow) <- Keyword.get(opts, :allow_merge, false) do
+         allow when is_boolean(allow) <- Keyword.get(opts, :allow_merge, false),
+         {:ok, mode, base} <- merge_mode(opts, head) do
       scope = "/repos/" <> repo
       pr = "#{scope}/pulls/#{number}"
       branch = "#{scope}/branches/" <> URI.encode(target, &URI.char_unreserved?/1)
@@ -56,10 +59,11 @@ defmodule SymphonyElixir.GitHub.OperatorCli do
          target: target,
          number: number,
          head: head,
+         mode: Atom.to_string(mode),
          pr: pr,
          merge: pr <> "/merge",
          scope: scope,
-         reads: MapSet.new([pr, branch, branch <> "/protection", "#{scope}/git/commits/#{head}"]),
+         reads: pinned_reads(mode, scope, pr, branch, base, head),
          merge_read: nil,
          argv: cli_args(home, gh),
          runner: runner,
@@ -82,9 +86,9 @@ defmodule SymphonyElixir.GitHub.OperatorCli do
     end
   end
 
-  def handle_call({:put, path, body}, _from, %{merge: path, head: head} = state) do
+  def handle_call({:put, path, body}, _from, %{merge: path, head: head, mode: mode} = state) do
     cond do
-      not state.writable or body != %{"sha" => head, "merge_method" => "squash"} ->
+      not state.writable or body != %{"sha" => head, "merge_method" => mode} ->
         {:reply, {:error, :out_of_scope}, state}
 
       state.attempted ->
@@ -93,12 +97,36 @@ defmodule SymphonyElixir.GitHub.OperatorCli do
       true ->
         # The coordinator already made its durable claim; never retry a PUT
         # from this process even if DNS, network, output, or exit was ambiguous.
-        result = invoke(state, "PUT", path, ["-f", "sha=#{head}", "-f", "merge_method=squash"])
+        result = invoke(state, "PUT", path, ["-f", "sha=#{head}", "-f", "merge_method=#{mode}"])
         {:reply, result, %{state | attempted: true}}
     end
   end
 
   def handle_call(_request, _from, state), do: {:reply, {:error, :out_of_scope}, state}
+
+  defp merge_mode(opts, head) do
+    case Keyword.get(opts, :mode, :squash) do
+      :squash ->
+        {:ok, :squash, nil}
+
+      :merge ->
+        base = opts[:base]
+        if sha?(base) and base != head, do: {:ok, :merge, base}, else: :error
+
+      _ ->
+        :error
+    end
+  end
+
+  defp pinned_reads(mode, scope, pr, branch, base, head) do
+    reads = MapSet.new([pr, branch, branch <> "/protection", "#{scope}/git/commits/#{head}"])
+
+    if mode == :merge do
+      MapSet.put(reads, "#{scope}/compare/#{base}...#{head}?per_page=1")
+    else
+      reads
+    end
+  end
 
   defp request(client, method, path, body) do
     GenServer.call(client, {method, path, body}, :infinity)

@@ -19,6 +19,8 @@ defmodule SymphonyElixir.Application do
 
   use Application
 
+  alias SymphonyElixir.DeliveryBoot
+
   @dialyzer {:nowarn_function, start_burrito_cli: 0}
 
   @impl true
@@ -33,21 +35,25 @@ defmodule SymphonyElixir.Application do
   @doc false
   @spec start_runtime() :: Supervisor.on_start()
   def start_runtime do
-    :ok = SymphonyElixir.LogFile.configure()
+    delivery_config = Application.get_env(:symphony_elixir, :delivery_loops)
 
-    children = [
-      {Phoenix.PubSub, name: SymphonyElixir.PubSub},
-      SymphonyElixir.WorkflowStore,
-      SymphonyElixir.AgentRuntimeSupervisor,
-      SymphonyElixir.HttpServer,
-      SymphonyElixir.StatusDashboard
-    ]
+    with {:ok, delivery_children} <- DeliveryBoot.child_specs(delivery_config) do
+      :ok = SymphonyElixir.LogFile.configure()
 
-    Supervisor.start_link(
-      children ++ admission_children(),
-      strategy: :one_for_one,
-      name: SymphonyElixir.Supervisor
-    )
+      children = [
+        {Phoenix.PubSub, name: SymphonyElixir.PubSub},
+        SymphonyElixir.WorkflowStore,
+        SymphonyElixir.AgentRuntimeSupervisor,
+        SymphonyElixir.HttpServer,
+        SymphonyElixir.StatusDashboard
+      ]
+
+      Supervisor.start_link(
+        children ++ admission_children() ++ delivery_children,
+        strategy: :one_for_one,
+        name: SymphonyElixir.Supervisor
+      )
+    end
   end
 
   @impl true

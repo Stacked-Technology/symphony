@@ -11,6 +11,8 @@ defmodule SymphonyElixir.GitHub.CheckedMergeTest do
   @head String.duplicate("b", 40)
   @tree String.duplicate("c", 40)
   @merged String.duplicate("d", 40)
+  @other_parent String.duplicate("e", 40)
+  @compare "#{@scope}/compare/#{@base}...#{@head}?per_page=1"
   @options %{repository: "example/project", target: "release/v1.2", required_check: "required-ci"}
   @receipt Map.merge(Map.take(@options, [:repository, :target]), %{
              number: 17,
@@ -21,6 +23,7 @@ defmodule SymphonyElixir.GitHub.CheckedMergeTest do
              reviewed: true
            })
   @open_pr %{
+    "number" => 17,
     "state" => "open",
     "draft" => false,
     "base" => %{"repo" => %{"full_name" => "example/project"}, "ref" => "release/v1.2", "sha" => @base},
@@ -34,6 +37,14 @@ defmodule SymphonyElixir.GitHub.CheckedMergeTest do
   }
   @candidate %{"sha" => @head, "parents" => [%{"sha" => @base}], "tree" => %{"sha" => @tree}}
   @result_commit Map.put(@candidate, "sha", @merged)
+  @compare_evidence %{
+    "status" => "ahead",
+    "ahead_by" => 3,
+    "behind_by" => 0,
+    "base_commit" => %{"sha" => @base},
+    "merge_base_commit" => %{"sha" => @base}
+  }
+  @ordered_parents [%{"sha" => @base}, %{"sha" => @head}]
 
   test "uses one head-pinned merge and reconciles an uncertain response" do
     request = transport(self(), %{merge_reply: {:error, :timeout}})
@@ -83,18 +94,91 @@ defmodule SymphonyElixir.GitHub.CheckedMergeTest do
     refute_received {:write, _, _}
   end
 
+  test "merge mode preserves a multi-parent candidate after verifying exact ancestry" do
+    request =
+      transport(self(), %{
+        candidate_parents: [%{"sha" => @other_parent}, %{"sha" => @base}],
+        result_parents: @ordered_parents
+      })
+
+    assert {:ok, @merged} = CheckedMerge.run(Map.put(@options, :mode, :merge), @receipt, request)
+    assert_receive {:write, @merge_path, %{"sha" => @head, "merge_method" => "merge"}}
+    refute_received {:write, _, _}
+  end
+
+  test "merge mode rejects unknown or mismatched ancestry before writing" do
+    for compare <- [
+          {:error, :unknown},
+          {:ok, %{@compare_evidence | "merge_base_commit" => %{"sha" => @other_parent}}},
+          {:ok, %{@compare_evidence | "status" => "diverged"}},
+          {:ok, %{@compare_evidence | "behind_by" => 1}},
+          {:ok, %{@compare_evidence | "ahead_by" => 0}}
+        ] do
+      request = transport(self(), %{compare: compare})
+
+      assert {:error, :stale_or_unverified_candidate} =
+               CheckedMerge.run(Map.put(@options, :mode, :merge), @receipt, request)
+    end
+
+    request = transport(self(), %{candidate_parents: []})
+
+    assert {:error, :stale_or_unverified_candidate} =
+             CheckedMerge.run(Map.put(@options, :mode, :merge), @receipt, request)
+
+    request = transport(self(), %{})
+
+    assert {:error, :invalid_merge_scope_or_receipt} =
+             CheckedMerge.run(Map.put(@options, :mode, :rebase), @receipt, request)
+
+    refute_received {:write, _, _}
+  end
+
+  test "merge mode refuses to confirm the wrong parent order during restart readback" do
+    settings = Map.put(@options, :mode, :merge)
+    prior = Map.merge(@open_pr, %{"state" => "closed", "merged" => true, "merge_commit_sha" => @merged})
+    request = transport(self(), %{initial: prior, result_parents: @ordered_parents})
+    assert {:ok, @merged} = CheckedMerge.run(settings, @receipt, request)
+
+    for parents <- [[%{"sha" => @base}], Enum.reverse(@ordered_parents), [%{"sha" => @other_parent}, %{"sha" => @head}]] do
+      request = transport(self(), %{initial: prior, result_parents: parents})
+      assert {:error, :merge_unconfirmed} = CheckedMerge.run(settings, @receipt, request)
+    end
+
+    refute_received {:write, _, _}
+  end
+
+  test "does not confirm a post-write result from a differently scoped PR" do
+    other = put_in(@open_pr, ["base", "ref"], "main")
+    request = transport(self(), %{result_pr: other})
+    assert {:error, :merge_unconfirmed} = CheckedMerge.run(@options, @receipt, request)
+    assert_receive {:write, @merge_path, _}
+  end
+
   defp transport(test, opts) do
     seen = :atomics.new(1, [])
 
     fn
       :get, @pr, nil ->
-        if :atomics.get(seen, 1) == 0, do: {:ok, Map.get(opts, :initial, @open_pr)}, else: {:ok, %{"merged" => Map.get(opts, :merged, true), "merge_commit_sha" => @merged}}
+        if :atomics.get(seen, 1) == 0 do
+          {:ok, Map.get(opts, :initial, @open_pr)}
+        else
+          metadata = %{"state" => "closed", "merged" => Map.get(opts, :merged, true), "merge_commit_sha" => @merged}
+          {:ok, Map.merge(Map.get(opts, :result_pr, @open_pr), metadata)}
+        end
+
+      :get, @compare, nil ->
+        Map.get(opts, :compare, {:ok, @compare_evidence})
 
       :get, @scope <> "/git/commits/" <> @head, nil ->
-        {:ok, @candidate}
+        {:ok, Map.put(@candidate, "parents", Map.get(opts, :candidate_parents, @candidate["parents"]))}
 
       :get, @scope <> "/git/commits/" <> @merged, nil ->
-        {:ok, Map.put(@result_commit, "tree", %{"sha" => Map.get(opts, :result_tree, @tree)})}
+        metadata = %{
+          "tree" => %{"sha" => Map.get(opts, :result_tree, @tree)},
+          "parents" => Map.get(opts, :result_parents, @result_commit["parents"])
+        }
+
+        {:ok, Map.merge(@result_commit, metadata)}
 
       :get, @branch <> "/protection", nil ->
         Map.get(opts, :protection, {:ok, @protection})
