@@ -158,6 +158,17 @@ defmodule SymphonyElixir.GitHub.ReleasePublisher do
     :crypto.hash(:sha256, :erlang.term_to_binary(intent)) |> Base.encode16(case: :lower)
   end
 
+  @doc false
+  @spec fixture_body(ReleaseCoordinator.snapshot(), String.t()) :: map()
+  def fixture_body(snapshot, branch), do: request_body(snapshot, branch, publication_key(snapshot))
+
+  @doc false
+  @spec pulls_query(String.t(), String.t(), String.t()) :: String.t()
+  def pulls_query(repo, branch, target) do
+    [owner, _repo] = String.split(repo, "/", parts: 2)
+    URI.encode_query(state: "all", head: "#{owner}:#{branch}", base: target, per_page: @page_size)
+  end
+
   defp request_body(snapshot, branch, key) do
     %{
       "base" => snapshot.target,
@@ -169,9 +180,8 @@ defmodule SymphonyElixir.GitHub.ReleasePublisher do
   end
 
   defp reconcile(state, body, snapshot) do
-    [owner, _repo] = String.split(state.repository, "/", parts: 2)
     branch = body["head"]
-    query = URI.encode_query(state: "all", head: "#{owner}:#{branch}", base: snapshot.target, per_page: @page_size)
+    query = pulls_query(state.repository, branch, snapshot.target)
 
     case get(state, "/pulls?" <> query) do
       {:ok, []} -> create_once(state, body, snapshot, {state.repository, branch})

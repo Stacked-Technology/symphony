@@ -1,0 +1,25 @@
+{
+  "id": 730,
+  "name": "Synthetic release fixture freeze",
+  "target": "branch",
+  "source_type": "Repository",
+  "source": "example/synthetic",
+  "enforcement": "active",
+  "bypass_actors": [],
+  "conditions": {
+    "ref_name": {
+      "include": [
+        "refs/heads/fixture/target",
+        "refs/heads/fixture/candidates/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      ],
+      "exclude": []
+    }
+  },
+  "rules": [
+    {
+      "type": "update",
+      "parameters": {"update_allows_fetch_and_merge": false}
+    },
+    {"type": "deletion"}
+  ]
+}
