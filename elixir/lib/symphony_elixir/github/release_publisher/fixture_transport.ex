@@ -175,11 +175,17 @@ defmodule SymphonyElixir.GitHub.ReleasePublisher.FixtureTransport do
         _ -> true
       end)
 
-    Enum.sort(freeze_rules) ==
-      [
-        %{"type" => "deletion"},
-        %{"type" => "update", "parameters" => %{"update_allows_fetch_and_merge" => false}}
-      ]
+    # GitHub also serializes the default update restriction without a parameters key.
+    case Enum.sort(freeze_rules) do
+      [%{"type" => "deletion"}, update] ->
+        update in [
+          %{"type" => "update"},
+          %{"type" => "update", "parameters" => %{"update_allows_fetch_and_merge" => false}}
+        ]
+
+      _ ->
+        false
+    end
   end
 
   defp perform(context, method, path, body, deadline, purpose \\ :publication) do

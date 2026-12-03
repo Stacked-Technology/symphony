@@ -319,6 +319,14 @@ defmodule SymphonyElixir.GitHub.ReleasePublisher.FixtureTransportTest do
     assert posts(ctx) == []
   end
 
+  test "accepts GitHub's exact parameterless update restriction", ctx do
+    rules = [%{"type" => "update"}, %{"type" => "deletion"}]
+    reply(ctx, @ruleset_path, {:json, 200, %{ctx.ruleset | "rules" => rules}})
+
+    assert :ok = FixtureTransport.verify_fixture(ctx.context)
+    assert posts(ctx) == []
+  end
+
   test "absent, ambiguous or bypassable immutable-ref proof prevents all writes", ctx do
     ruleset = ctx.ruleset
     assert :ok = FixtureTransport.verify_fixture(ctx.context)
