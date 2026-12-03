@@ -8,11 +8,13 @@ defmodule SymphonyElixir.GitHub.OperatorBatchProgress do
   write readiness and admission requests for its batch. A durable atomic
   claim must be synced before granting `:dispatch`, never released after an
   uncertain response. Later ticks reconcile observations and do not retry
-  those writes. The merge itself is owned by OperatorRelease.
+  those writes. The merge itself is owned by OperatorRelease. An observed
+  merge can reconcile an already-dispatched exact intent without asking
+  admission, review, or policy for fresh authorization; this cannot write
+  remotely. A moved target still holds unmerged work.
   """
 
   alias SymphonyElixir.GitHub.{BranchName, OperatorRelease}
-  alias SymphonyElixir.ReleaseMergeJournal
 
   @type candidate :: %{
           repository: String.t(),
@@ -78,9 +80,12 @@ defmodule SymphonyElixir.GitHub.OperatorBatchProgress do
     end
   end
 
-  defp advance({:ok, phase, observation}, settings, candidate, journal, adapters) when phase in [:ready, :merged] do
+  defp advance({:ok, :merged, _}, settings, candidate, journal, _adapters),
+    do: release_result(OperatorRelease.reconcile(settings, candidate, journal))
+
+  defp advance({:ok, :ready, observation}, settings, candidate, journal, adapters) do
     case adapters.admission.(candidate) do
-      :not_requested when phase == :ready ->
+      :not_requested ->
         request_admission(adapters, candidate, observation)
 
       {:ok, %{candidate: ^candidate, outcome: :passed, evidence: id} = admission} when is_binary(id) and id != "" ->
@@ -109,29 +114,22 @@ defmodule SymphonyElixir.GitHub.OperatorBatchProgress do
     with {:ok, %{candidate: ^candidate, outcome: :approved, evidence: id} = review}
          when is_binary(id) and id != "" <- adapters.review.(candidate),
          :allow <- adapters.policy.(:merge, candidate, %{observation: observation, admission: admission, review: review}),
-         {:ok, phase, _} when phase in [:ready, :merged] <- observe(adapters, candidate),
-         :ok <- merge_phase(phase, settings, journal, candidate) do
-      case OperatorRelease.run(settings, %{candidate: candidate, admission: admission, review: review}, journal) do
-        {:ok, commit} -> {:ok, {:merged, commit}}
-        {:error, reason} -> {:hold, reason}
-      end
+         {:ok, phase, _} when phase in [:ready, :merged] <- observe(adapters, candidate) do
+      release(settings, candidate, journal, phase, %{candidate: candidate, admission: admission, review: review})
     else
       {:hold, _} = hold -> hold
       _ -> {:hold, :review_unverified_or_merge_not_authorized}
     end
   end
 
-  defp merge_phase(:ready, _settings, _journal, _candidate), do: :ok
+  defp release(settings, candidate, journal, :merged, _receipt),
+    do: release_result(OperatorRelease.reconcile(settings, candidate, journal))
 
-  defp merge_phase(:merged, settings, journal, candidate) do
-    intent = Map.put(candidate, :mode, Map.get(settings, :mode, :squash))
+  defp release(settings, _candidate, journal, :ready, receipt),
+    do: release_result(OperatorRelease.run(settings, receipt, journal))
 
-    case ReleaseMergeJournal.lookup(journal, intent) do
-      {:ok, :uncertain} -> :ok
-      {:ok, {:confirmed, _}} -> :ok
-      _ -> {:hold, :merge_attempt_not_found}
-    end
-  end
+  defp release_result({:ok, commit}), do: {:ok, {:merged, commit}}
+  defp release_result({:error, reason}), do: {:hold, reason}
 
   defp observe(adapters, candidate) do
     case adapters.read.(candidate) do

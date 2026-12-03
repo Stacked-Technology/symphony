@@ -156,9 +156,14 @@ defmodule SymphonyElixir.GitHub.OperatorBatchProgressTest do
     adapters: adapters,
     tmp_dir: dir
   } do
-    {:ok, journal} = ReleaseMergeJournal.start_link(Path.join(dir, "release.dets"))
+    path = Path.join(dir, "release.dets")
+    {:ok, journal} = ReleaseMergeJournal.start_link(path)
     assert {:ok, :dispatch} = ReleaseMergeJournal.claim(journal, Map.put(@candidate, :mode, :merge))
-    Agent.update(agent, &%{&1 | phase: :merged, base: @other, admission: evidence(:passed), review: evidence(:approved)})
+    GenServer.stop(journal)
+    {:ok, journal} = ReleaseMergeJournal.start_link(path)
+    Agent.update(agent, &%{&1 | phase: :merged, base: @other})
+    no_reapproval = fn _ -> flunk("reconciliation must not request current review or admission") end
+    read_only = %{adapters | admission: no_reapproval, review: no_reapproval, policy: fn _, _, _ -> flunk() end}
     owner = self()
 
     runner = fn _, args, _ ->
@@ -178,8 +183,13 @@ defmodule SymphonyElixir.GitHub.OperatorBatchProgressTest do
     end
 
     config = Map.put(@settings, :runner, runner)
-    assert {:ok, {:merged, @other}} = tick(adapters, config, journal)
-    assert {:ok, {:merged, @other}} = tick(adapters, config, journal)
+    assert {:ok, {:merged, @other}} = tick(read_only, config, journal)
+    assert {:ok, {:merged, @other}} = tick(read_only, config, journal)
+    Agent.update(agent, &%{&1 | admission: evidence(:passed), review: evidence(:approved)})
+    stale = with_reads(adapters, [observation(:ready), observation(:ready, @other)])
+    assert {:hold, :stale_candidate} = tick(stale, config, journal)
+    racing = with_reads(adapters, [observation(:ready), observation(:merged, @other)])
+    assert {:ok, {:merged, @other}} = tick(racing, config, journal)
     refute_received {:github, "PUT"}
   end
 

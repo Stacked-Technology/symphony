@@ -49,6 +49,36 @@ defmodule SymphonyElixir.GitHub.OperatorRelease do
 
   def run(_config, _receipt, _journal), do: {:error, :invalid_operator_release_settings}
 
+  @doc """
+  Reconcile an already-dispatched merge without obtaining new approval or
+  dispatching again. An exact existing journal claim and fresh authenticated
+  PR/commit observations are both required; a recorded confirmation by itself
+  is not evidence that the requested remote merge still matches.
+  """
+  @spec reconcile(term(), term(), GenServer.server()) :: result()
+  def reconcile(%{repository: repo, target: target, gh_path: path} = config, candidate, journal)
+      when is_binary(path) do
+    with %{repository: ^repo, target: ^target, number: _, base: _, head: _, tree: _}
+         when map_size(candidate) == 6 <- candidate,
+         mode when mode in [:merge, :squash] <- Map.get(config, :mode, :squash),
+         intent <- Map.put(candidate, :mode, mode),
+         {:ok, recorded} <- ReleaseMergeJournal.lookup(journal, intent),
+         {:ok, expected_commit} <- previous_dispatch(recorded) do
+      with_cli(cli_options(config, intent), &confirm_readback(&1, journal, intent, expected_commit))
+    else
+      {:error, _} = error -> error
+      _ -> {:error, :invalid_operator_release_receipt}
+    end
+  catch
+    :exit, _ -> {:error, :merge_journal_unavailable}
+  end
+
+  def reconcile(_, _, _), do: {:error, :invalid_operator_release_settings}
+
+  defp previous_dispatch(:unclaimed), do: {:error, :merge_attempt_not_found}
+  defp previous_dispatch(:uncertain), do: {:ok, :observed}
+  defp previous_dispatch({:confirmed, commit}), do: {:ok, commit}
+
   defp candidate(%{candidate: candidate, admission: admission, review: review}) do
     with %{repository: _, target: _, number: _, base: _, head: _, tree: _} when map_size(candidate) == 6 <- candidate,
          %{candidate: ^candidate, outcome: :passed, evidence: admission_evidence} <- admission,
@@ -70,9 +100,7 @@ defmodule SymphonyElixir.GitHub.OperatorRelease do
       accepted = Map.merge(intent, %{outcome: :passed, reviewed: true})
 
       with {:ok, commit} <- CheckedMerge.run(config, accepted, request),
-           {:ok, proof} <- confirmed_evidence(read, intent, commit) do
-        ReleaseMergeJournal.confirm(journal, intent, proof)
-      end
+           do: confirm_readback(read, journal, intent, commit)
     end)
   end
 
@@ -91,11 +119,18 @@ defmodule SymphonyElixir.GitHub.OperatorRelease do
 
   defp request_policy(read, _journal, _intent, _already_claimed, _opts), do: read
 
-  defp confirmed_evidence(read, %{repository: repo, target: target, number: number, head: head} = intent, commit) do
+  defp confirm_readback(read, journal, intent, expected_commit) do
+    with {:ok, proof} <- confirmed_evidence(read, intent, expected_commit) do
+      ReleaseMergeJournal.confirm(journal, intent, proof)
+    end
+  end
+
+  defp confirmed_evidence(read, %{repository: repo, target: target, number: number, head: head} = intent, expected_commit) do
     prefix = "/repos/#{repo}"
     pr_path = "#{prefix}/pulls/#{number}"
 
-    with {:ok, pull} <- read.(:get, pr_path, nil),
+    with {:ok, %{"merge_commit_sha" => commit} = pull} when is_binary(commit) <- read.(:get, pr_path, nil),
+         true <- expected_commit == :observed or expected_commit == commit,
          true <- merged_pull?(pull, intent, commit),
          {:ok, %{"sha" => ^commit, "tree" => %{"sha" => tree}, "parents" => parents}} <-
            read.(:get, "#{prefix}/git/commits/#{commit}", nil),

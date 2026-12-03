@@ -131,27 +131,20 @@ defmodule SymphonyElixir.OperatorDeliveryRuntimeTest do
     end
   end
 
-  test "only exact checked merged evidence triggers durable completion, no new inventory", %{tmp_dir: dir} do
+  test "normal loop reopens the durable claim and completes without approval or another write", %{tmp_dir: dir} do
     test = self()
+
+    intent = Map.put(@candidate, :mode, :merge)
+    config = setup_config(dir, fn _, _ -> flunk() end)
+    {:ok, journal} = ReleaseMergeJournal.start_link(config.merge_journal)
+    assert {:ok, :dispatch} == ReleaseMergeJournal.claim(journal, intent)
+    GenServer.stop(journal)
 
     for verdict <- [:finished, :forged, :missing] do
       config =
         setup_config(dir, fn
           "progress_next", args ->
-            # Model a prior actual write's durable claim before observing its
-            # exact merged result. No local fixture path makes the merge call.
-            intent = Map.put(@candidate, :mode, :merge)
-            _claim = ReleaseMergeJournal.claim(ReleaseMergeJournal, intent)
             response(args, %{"status" => "ready", "candidate" => @wire})
-
-          operation, %{"candidate" => @wire} = args when operation in ["progress_admission", "progress_review"] ->
-            if operation == "progress_admission",
-              do: response(args, %{"status" => "passed", "evidence" => "run"}),
-              else: response(args, %{"status" => "approved", "evidence" => "review"})
-
-          "progress_policy", %{"candidate" => @wire, "action" => "merge", "proof" => proof} = args ->
-            assert proof["admission_evidence"] == "run"
-            response(Map.delete(args, "proof"), %{"status" => "allow"})
 
           "progress_finish", args ->
             send(test, {:finish, args})
