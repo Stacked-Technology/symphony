@@ -206,6 +206,12 @@ defmodule SymphonyElixir.OperatorDeliveryRuntimeTest do
 
         "delivery_validate", args ->
           send(owner, {:fresh_validation, args["candidate"], Agent.get(state, & &1)["rebuilt"]})
+          response(args, %{"status" => "passed", "key" => "fresh-rebuilt-proof"})
+
+        "delivery_claim", args ->
+          send(owner, {:fresh_claim, args["intent"]})
+          # Stop before any remote publication; the persisted intent must
+          # contain the fresh proof, not the superseded batch's proof.
           {:hold, :unknown}
       end)
 
@@ -219,6 +225,7 @@ defmodule SymphonyElixir.OperatorDeliveryRuntimeTest do
     start_supervised!({OperatorDeliveryRuntime, config})
     assert_receive {:fresh_validation, %{"base" => ^target} = validated, rebuilt}, 4000
     assert validated == rebuilt
+    assert_receive {:fresh_claim, %{"candidate" => ^rebuilt, "validation_key" => "fresh-rebuilt-proof"}}, 4000
   end
 
   test "stale progression holds without paired commands or while a merge write is unresolved", %{tmp_dir: dir} do
