@@ -69,7 +69,7 @@ defmodule SymphonyElixir.GitHub.OperatorGitRunner do
 
   defp execute_if_allowed(settings, argv) do
     case allow(settings, argv) do
-      {:ok, kind, exact} -> execute(settings, kind, exact)
+      {:ok, kind, exact} -> execute_isolated(settings, kind, exact)
       :error -> :error
     end
   end
@@ -97,6 +97,16 @@ defmodule SymphonyElixir.GitHub.OperatorGitRunner do
 
   defp allow(_, _), do: :error
 
+  defp execute_isolated(settings, kind, argv) do
+    tag = make_ref()
+    {pid, monitor} = spawn_monitor(fn -> exit({tag, execute(settings, kind, argv)}) end)
+
+    receive do
+      {:DOWN, ^monitor, :process, ^pid, {^tag, {:ok, _} = ok}} -> ok
+      {:DOWN, ^monitor, :process, ^pid, _} -> :error
+    end
+  end
+
   defp execute(settings, kind, argv) do
     deadline = System.monotonic_time(:millisecond) + settings.timeout_ms
 
@@ -112,9 +122,6 @@ defmodule SymphonyElixir.GitHub.OperatorGitRunner do
       ])
 
     collect(port, kind, deadline, [])
-  rescue
-    ArgumentError -> :error
-    ErlangError -> :error
   end
 
   defp environment(settings) do
@@ -154,10 +161,10 @@ defmodule SymphonyElixir.GitHub.OperatorGitRunner do
   end
 
   defp close(port) do
-    if Port.info(port), do: Port.close(port)
+    # The short-lived process owns the port and any late messages. Asynchronous
+    # close is harmless even if the port has just exited.
+    send(port, {self(), :close})
     :error
-  rescue
-    ArgumentError -> :error
   end
 
   defp accept(:config, ""), do: {:ok, ""}

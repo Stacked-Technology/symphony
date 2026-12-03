@@ -90,6 +90,16 @@ defmodule SymphonyElixir.OperatorGitRunnerTest do
     end
   end
 
+  test "fails closed when the checkout is gone", %{script: script} do
+    missing = Path.join(Path.dirname(script), "missing")
+    {:ok, run} = OperatorGitRunner.new(%{settings("/usr/bin/git", 1_000) | checkout: missing})
+    assert run.(missing, @config) == :error
+  end
+
+  test "requires explicit scope" do
+    assert OperatorGitRunner.new(Map.delete(settings("/usr/bin/git", 1_000), :repository)) == :error
+  end
+
   defp runner(script, body, timeout \\ 2_000) do
     File.write!(script, "#!/bin/sh\n" <> body <> "\n")
     File.chmod!(script, 0o700)
