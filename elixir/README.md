@@ -196,6 +196,13 @@ Notes:
     fast_label: fast
   ```
 
+- Set `agent.prioritize_urgent_fast: true` to put eligible Linear issues with
+  **Urgent** priority and a valid Fast profile ahead of other Urgent issues
+  in a dispatch poll. It defaults to `false`. Existing priority and
+  oldest-first ordering are preserved within each group; Fast by itself
+  never boosts a lower-priority issue. The option does not change worker
+  capacity, interrupt running tasks, or alter retry backoff.
+
 - Safer Codex defaults are used when policy fields are omitted:
   - `codex.approval_policy` defaults to `{"reject":{"sandbox_approval":true,"rules":true,"mcp_elicitations":true}}`
   - `codex.thread_sandbox` defaults to `workspace-write`
