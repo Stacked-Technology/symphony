@@ -19,6 +19,8 @@ polling:
   interval_ms: 5000
 workspace:
   root: ~/code/symphony-workspaces
+delivery:
+  mode: traditional_pr
 hooks:
   after_create: |
     git clone --depth 1 https://github.com/openai/symphony .

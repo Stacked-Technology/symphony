@@ -2,6 +2,7 @@ defmodule SymphonyElixir.BatchDeliveryTest do
   use ExUnit.Case, async: true
 
   alias SymphonyElixir.BatchDelivery
+  alias SymphonyElixir.Config.Schema
 
   setup do
     root = Path.join(System.tmp_dir!(), "symphony-batch-test-" <> Base.url_encode64(:crypto.strong_rand_bytes(12)))
@@ -59,6 +60,39 @@ defmodule SymphonyElixir.BatchDeliveryTest do
   test "failed validation does not publish", ctx do
     assert BatchDelivery.run(ctx.request, fn _, _ -> {:error, :tests_failed} end, &unexpected_publish/1) ==
              {:error, :tests_failed}
+  end
+
+  test "either opt-in workflow mode uses the same immutable candidate contract", ctx do
+    for mode <- ["batch_pr", "local_first"] do
+      assert {:ok, settings} = Schema.parse(%{"delivery" => %{"mode" => mode}})
+
+      validate = fn checkout, sha ->
+        assert git(checkout, ["rev-parse", "HEAD"]) == sha
+        send(self(), {:validated, sha})
+        :ok
+      end
+
+      publish = fn candidate -> {:ok, candidate} end
+
+      assert {:ok, %{sha: sha, base: base, changesets: changesets}} =
+               BatchDelivery.run(settings.delivery.mode, ctx.request, validate, publish)
+
+      assert_received {:validated, ^sha}
+      refute_received {:validated, _}
+      assert base == ctx.base
+      assert changesets == ctx.request.changesets
+      assert git(ctx.repo, ["rev-parse", "main"]) == base
+    end
+  end
+
+  test "an omitted or explicit traditional PR mode never starts a batch", ctx do
+    for config <- [%{}, %{"delivery" => %{"mode" => "traditional_pr"}}] do
+      assert {:ok, settings} = Schema.parse(config)
+      assert settings.delivery.mode == :traditional_pr
+
+      assert BatchDelivery.run(settings.delivery.mode, ctx.request, &unexpected_validation/2, &unexpected_publish/1) ==
+               {:error, :batch_delivery_disabled}
+    end
   end
 
   test "conflicting changes do not validate or publish", ctx do

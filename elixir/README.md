@@ -214,6 +214,10 @@ codex:
 - If `WORKFLOW.md` is missing or has invalid YAML at startup, Symphony does not boot.
 - If a later reload fails, Symphony keeps running with the last known good workflow and logs the
   reload error until the file is fixed.
+- `delivery.mode` defaults to `traditional_pr`. Choose `batch_pr` for a combined PR from selected
+  task commits, or `local_first` for local intake through `hooks.submit_changeset`. A trusted caller
+  supplies the exact commits and adapters to the batch executor. See the
+  [delivery configuration and examples](../docs/agent-native-delivery.md#configure-delivery-in-workflowmd).
 - `server.port` or CLI `--port` enables the optional Phoenix LiveView dashboard and JSON API at
   `/`, `/api/v1/state`, `/api/v1/<issue_identifier>`, and `/api/v1/refresh`.
 
