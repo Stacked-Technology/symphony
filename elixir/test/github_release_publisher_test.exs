@@ -5,7 +5,7 @@ defmodule SymphonyElixir.GitHub.ReleasePublisherTest do
   alias SymphonyElixir.ReleaseCoordinator
 
   @repo "example/synthetic"
-  @target "main"
+  @target "release/v1.2"
   @namespace "release/candidates"
   @actor 101
   @base String.duplicate("a", 40)
@@ -13,7 +13,7 @@ defmodule SymphonyElixir.GitHub.ReleasePublisherTest do
   @tree String.duplicate("c", 40)
   @branch "#{@namespace}/#{@head}"
   @repo_path "/repos/#{@repo}"
-  @base_path @repo_path <> "/branches/main"
+  @base_path @repo_path <> "/branches/release%2Fv1.2"
   @head_path @repo_path <> "/branches/release%2Fcandidates%2F#{@head}"
   @commit_path @repo_path <> "/git/commits/#{@head}"
   @pulls @repo_path <> "/pulls"

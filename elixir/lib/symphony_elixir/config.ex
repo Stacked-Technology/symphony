@@ -117,6 +117,9 @@ defmodule SymphonyElixir.Config do
   @spec validate_settings(Schema.t()) :: :ok | {:error, term()}
   def validate_settings(settings) do
     cond do
+      settings.delivery.mode == :local_first and is_nil(settings.hooks.submit_changeset) ->
+        {:error, {:invalid_workflow_config, "delivery.mode local_first requires hooks.submit_changeset"}}
+
       not is_nil(settings.hooks.submit_changeset) and settings.worker.ssh_hosts != [] ->
         {:error, {:invalid_workflow_config, "hooks.submit_changeset requires local workers"}}
 

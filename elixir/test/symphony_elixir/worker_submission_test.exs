@@ -39,13 +39,49 @@ defmodule SymphonyElixir.WorkerSubmissionTest do
     %{opts: opts, events: Path.join([workspaces, @issue.identifier, "events"])}
   end
 
-  test "successful local attempt calls the configured intake with exact identity before cleanup", %{opts: opts, events: events} do
+  test "a legacy hook-only workflow submits with exact identity before cleanup", %{opts: opts, events: events} do
     configure(opts,
       hook_submit_changeset: ~S(printf '%s/%s\n' "$SYMPHONY_ISSUE_ID" "$SYMPHONY_ISSUE_IDENTIFIER" >> events)
     )
 
+    assert Config.settings!().delivery.mode == :traditional_pr
     assert :ok = run_issue()
     assert File.read!(events) == "issue-exact/T-41\ncleanup\n"
+  end
+
+  test "explicit traditional PR and batch PR modes need no local intake hook", %{opts: opts, events: events} do
+    for mode <- [:traditional_pr, :batch_pr] do
+      configure(opts, delivery_mode: mode)
+      assert :ok = Config.validate!()
+      assert Config.settings!().delivery.mode == mode
+      assert :ok = run_issue()
+    end
+
+    assert File.read!(events) == "cleanup\ncleanup\n"
+  end
+
+  test "local-first workflow submits before cleanup and rejects an invalid reload", %{opts: opts, events: events} do
+    configure(opts, delivery_mode: :local_first)
+
+    assert {:error, {:invalid_workflow_config, "delivery.mode local_first requires hooks.submit_changeset"}} =
+             Config.validate!()
+
+    configure(opts, delivery_mode: :local_first, hook_submit_changeset: "printf 'submit\\n' >> events")
+    assert :ok = Config.validate!()
+    assert Config.settings!().delivery.mode == :local_first
+    assert :ok = run_issue()
+    assert File.read!(events) == "submit\ncleanup\n"
+
+    configure(opts,
+      delivery_mode: :local_first,
+      hook_submit_changeset: "exit 1",
+      worker_ssh_hosts: ["worker.example"]
+    )
+
+    assert {:error, {:invalid_workflow_config, "hooks.submit_changeset requires local workers"}} = Config.validate!()
+    assert Config.settings!().worker.ssh_hosts == []
+    assert :ok = run_issue()
+    assert File.read!(events) == "submit\ncleanup\nsubmit\ncleanup\n"
   end
 
   test "submit hook cannot inherit coordinator secrets but ordinary cleanup still can", %{opts: opts, events: events} do
@@ -98,6 +134,13 @@ defmodule SymphonyElixir.WorkerSubmissionTest do
              Schema.parse(%{"hooks" => %{"submit_changeset" => "    "}})
 
     assert reason =~ "must not be blank"
+  end
+
+  test "delivery.mode rejects unknown, empty and non-string YAML values" do
+    for mode <- ["batched", "", false] do
+      assert {:error, {:invalid_workflow_config, reason}} = Schema.parse(%{"delivery" => %{"mode" => mode}})
+      assert reason =~ "delivery.mode is invalid"
+    end
   end
 
   defp configure(defaults, overrides),

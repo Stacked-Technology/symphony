@@ -22,6 +22,42 @@ the updated base before publishing. Start with deterministic Git operations and
 a local test command. Do not require a cache, speculative scheduling, multiple
 hosts, a new service, or an automatic production deploy to prove the flow.
 
+## Configure delivery in `WORKFLOW.md`
+
+Set `delivery.mode` in the YAML front matter. Omitting it preserves
+`traditional_pr`.
+
+| Mode | Worker workflow | Batch inputs |
+| --- | --- | --- |
+| `traditional_pr` | The workflow prompt drives the ordinary task-to-PR process. | The workflow disables batch execution. |
+| `batch_pr` | The prompt can keep per-task PRs for review. | A trusted caller selects the exact commits from the task PRs and supplies them to the executor for one combined PR. |
+| `local_first` | Tell workers in the prompt to leave local commits for intake without opening per-task PRs. | The required local `hooks.submit_changeset` hands off completed work. A trusted caller supplies selected commits to the executor. |
+
+For example, enable batch PR delivery with the following front matter:
+
+```yaml
+delivery:
+  mode: batch_pr
+```
+
+A trusted coordinator uses `Config.settings()` to read the validated workflow
+and passes `settings.delivery.mode` to
+`BatchDelivery.run(mode, request, validate, publish)`. The request contains the
+absolute repository path, full target ref, exact base SHA, and at least two
+distinct single-commit changesets directly based on that SHA. The validator
+receives the detached checkout and candidate SHA. The publisher receives the
+exact validated candidate and must enforce the expected base when proposing it.
+For `traditional_pr`, the workflow-aware entry point returns
+`{:error, :batch_delivery_disabled}`. Existing callers can still invoke the
+explicit `BatchDelivery.run(request, validate, publish)` API directly.
+
+The operator owns scheduling, commit selection, the validation and publication
+adapters, and any durable intake. The Markdown body still supplies the agent
+prompt. Symphony rejects invalid configurations at startup and retains its last
+valid workflow when a reload fails.
+
+## Verify publication before deployment
+
 ### Prove the GitHub publisher
 
 1. Run the synthetic publisher and coordinator tests before activation.
@@ -69,14 +105,17 @@ To connect a local worker to an operator-owned changeset intake, add the
 following to the consuming project's trusted workflow:
 
 ```yaml
+delivery:
+  mode: local_first
 hooks:
   submit_changeset: /absolute/operator-owned/path/submit-changeset
 ```
 
-Omit the hook for the existing task-to-PR behavior. Symphony captures the hook
-at attempt startup and invokes it after a normally completed local agent run
-and before cleanup. Its current directory is the issue workspace, and
-`SYMPHONY_ISSUE_ID` and `SYMPHONY_ISSUE_IDENTIFIER` hold the exact tracker
+`local_first` requires a nonblank hook and local workers (`worker.ssh_hosts`
+must be empty). Existing workflows that declare only the hook continue to
+submit. Symphony captures the hook at attempt startup and invokes it after a
+normally completed local agent run and before cleanup. It runs from the issue
+workspace. `SYMPHONY_ISSUE_ID` and `SYMPHONY_ISSUE_IDENTIFIER` hold the exact tracker
 identity. It runs through a non-login system shell with a clean environment
 and a fixed system PATH; use absolute paths for other operator-installed
 tools. SSH workers are not supported by this initial intake hook.

@@ -27,6 +27,7 @@ defmodule SymphonyElixir.GitHub.AdmissionProvider do
   Remote publication still needs an independent current-base check.
   """
 
+  alias SymphonyElixir.GitHub.BranchName
   @behaviour SymphonyElixir.Admission.Provider
 
   @page_size 100
@@ -78,13 +79,13 @@ defmodule SymphonyElixir.GitHub.AdmissionProvider do
   defp configured(%{repository: repo, target: target, head: head, base: base}) do
     configs = Application.get_env(:symphony_elixir, :github_admission, %{})
 
-    with true <- Regex.match?(~r/\A[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\z/, repo) and valid_branch?(target),
+    with true <- Regex.match?(~r/\A[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\z/, repo) and BranchName.valid?(target),
          true <- valid_sha?(head) and valid_sha?(base),
          {:ok, config} <- Map.fetch(configs, repo),
          %{transport: transport, jobs: jobs} <- config,
          %{workflow_id: id, workflow_branch: branch, workflow_sha: sha, actor_id: actor} <- config,
          true <- is_atom(transport) and positive_integer?(id) and positive_integer?(actor),
-         true <- branch != target and valid_branch?(branch) and valid_sha?(sha) and valid_jobs?(jobs) do
+         true <- branch != target and BranchName.valid?(branch) and valid_sha?(sha) and valid_jobs?(jobs) do
       {:ok, config}
     else
       _ -> :rejected
@@ -180,7 +181,7 @@ defmodule SymphonyElixir.GitHub.AdmissionProvider do
   end
 
   defp find_run(config, key, candidate) do
-    query = URI.encode_query(%{event: "workflow_dispatch", branch: config.workflow_branch, per_page: @page_size})
+    query = URI.encode_query(branch: config.workflow_branch, event: "workflow_dispatch", per_page: @page_size)
     title = title(key, candidate)
 
     with {:ok, %{"total_count" => count, "workflow_runs" => runs}}
@@ -294,7 +295,6 @@ defmodule SymphonyElixir.GitHub.AdmissionProvider do
 
   defp valid_jobs?(jobs), do: is_map(jobs) and map_size(jobs) > 0 and Enum.all?(jobs, &valid_job?/1)
   defp valid_job?({name, label}), do: is_binary(name) and name != "" and label in @labels
-  defp valid_branch?(value), do: is_binary(value) and Regex.match?(~r/\A[A-Za-z0-9_][A-Za-z0-9_\/-]*\z/, value)
   defp valid_sha?(value), do: is_binary(value) and Regex.match?(~r/\A[0-9a-f]{40}\z/, value)
   defp valid_intent?(value), do: is_binary(value) and Regex.match?(~r/\A[0-9a-f]{64}\z/, value)
   defp title(key, candidate), do: "Symphony #{key} #{candidate.head} #{candidate.base}"
