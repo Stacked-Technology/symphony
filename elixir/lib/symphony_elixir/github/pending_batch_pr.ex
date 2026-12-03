@@ -7,7 +7,8 @@ defmodule SymphonyElixir.GitHub.PendingBatchPr do
   the separate admission step, including on the draft PR-opened event. The
   trusted owner must reserve the candidate namespace and keep its refs
   immutable through admission. Draft creation is not a statement that a moving
-  target was validated; the admission owner must read it again.
+  target was validated; the admission owner must read it again. Attributed
+  merge commits require a pinned immutable base-to-head ancestry comparison.
   """
 
   use GenServer
@@ -84,11 +85,9 @@ defmodule SymphonyElixir.GitHub.PendingBatchPr do
   end
 
   defp create_once(state, snapshot, body, {slot, key}, query) do
-    %{base: base, head: head, target: target, tree: tree} = snapshot
+    %{base: base, target: target} = snapshot
 
-    with {:ok, ^head} <- branch_head(state, body["head"]),
-         {:ok, %{"sha" => ^head, "tree" => %{"sha" => ^tree}, "parents" => [%{"sha" => ^base}]}} <-
-           request(state, :get, "/git/commits/#{head}", nil),
+    with :ok <- verify_candidate(state, snapshot, body["head"]),
          {:ok, target_head} <- branch_head(state, target),
          :ok <- require_current_target(base, target_head),
          true <- :dets.insert_new(@journal, {slot, key}),
@@ -107,6 +106,38 @@ defmodule SymphonyElixir.GitHub.PendingBatchPr do
     end
   end
 
+  defp verify_candidate(state, %{base: base, head: head, tree: tree}, branch) do
+    with {:ok, ^head} <- branch_head(state, branch),
+         {:ok, %{"sha" => ^head, "tree" => %{"sha" => ^tree}, "parents" => parents}} <-
+           request(state, :get, "/git/commits/#{head}", nil),
+         :ok <- verify_ancestry(state, base, head, parents),
+         {:ok, ^head} <- branch_head(state, branch) do
+      :ok
+    end
+  end
+
+  defp verify_ancestry(_state, base, _head, [%{"sha" => base}]), do: :ok
+
+  defp verify_ancestry(state, base, head, [_, _ | _] = parents) when is_integer(length(parents)) do
+    with true <- Enum.all?(parents, &valid_parent?(&1, head)),
+         {:ok,
+          %{
+            "status" => "ahead",
+            "ahead_by" => ahead,
+            "behind_by" => 0,
+            "base_commit" => %{"sha" => ^base},
+            "merge_base_commit" => %{"sha" => ^base}
+          }}
+         when is_integer(ahead) and ahead > 0 <- request(state, :get, "/compare/#{base}...#{head}?per_page=1", nil) do
+      :ok
+    end
+  end
+
+  defp verify_ancestry(_state, _base, _head, _parents), do: {:error, :unknown}
+
+  defp valid_parent?(%{"sha" => parent}, head), do: sha?(parent) and parent != head
+  defp valid_parent?(_parent, _head), do: false
+
   defp describe_pr(state, snapshot, body, pr) do
     %{repository: repo, target: target, base: base, head: head} = snapshot
     %{actor_id: actor} = state
@@ -122,6 +153,7 @@ defmodule SymphonyElixir.GitHub.PendingBatchPr do
          }
          when is_integer(number) and number > 0 and status in ["open", "closed"] and is_boolean(draft) <- pr,
          true <- marker == body["body"] and branch == body["head"] and sha?(observed_base),
+         :ok <- current_candidate(state, status, branch, head),
          {:ok, target_head} <- branch_head(state, target) do
       {:ok,
        %{
@@ -134,6 +166,12 @@ defmodule SymphonyElixir.GitHub.PendingBatchPr do
     else
       _ -> {:error, :unknown}
     end
+  end
+
+  defp current_candidate(_state, "closed", _branch, _head), do: :ok
+
+  defp current_candidate(state, "open", branch, head) do
+    with {:ok, ^head} <- branch_head(state, branch), do: :ok
   end
 
   defp pending_status("closed", _head, _observed, _base), do: :closed

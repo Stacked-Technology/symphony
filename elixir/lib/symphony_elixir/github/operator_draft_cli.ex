@@ -63,7 +63,8 @@ defmodule SymphonyElixir.GitHub.OperatorDraftCli do
   defp snapshot?(_config), do: false
 
   defp state(config, {home, gh, ms, runner, allow}) do
-    %{repository: repo, target: target, candidate_namespace: namespace, actor_id: actor, head: head} = config
+    %{repository: repo, target: target, candidate_namespace: namespace, actor_id: actor} = config
+    %{base: base, head: head} = config
     branch = namespace <> "/" <> head
     scope = "/repos/" <> repo
     pulls = scope <> "/pulls"
@@ -77,7 +78,8 @@ defmodule SymphonyElixir.GitHub.OperatorDraftCli do
           pulls <> "?" <> ReleasePublisher.pulls_query(repo, branch, target),
           scope <> "/branches/" <> encode_branch(target),
           scope <> "/branches/" <> encode_branch(branch),
-          scope <> "/git/commits/#{head}"
+          scope <> "/git/commits/#{head}",
+          scope <> "/compare/#{base}...#{head}?per_page=1"
         ]),
       argv: cli_args(home, gh),
       runner: runner,
