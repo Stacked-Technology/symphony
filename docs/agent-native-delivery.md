@@ -116,6 +116,23 @@ not itself batch, admit GitHub checks, merge, or update the tracker.
   deployment hooks, permissions, and rollback policy are consuming-repository
   concerns, not requirements of this fork's CI.
 
+## Phase 4 failure isolation prototype
+
+`SymphonyElixir.BatchIsolation.run/3` takes distinct changeset IDs in integration
+order, a validator for an exact ordered list on a fixed base, and a validation
+budget. When a batch fails, the prototype splits it in half and tries the earlier
+half first. Each trial includes the changes already retained. A failing singleton
+is checked alone when it first failed alongside other changes. If it passes
+alone, the result records the earlier changes it failed with and defers it.
+
+The prototype makes a fresh validation call for the final ordered combination,
+even when the same combination passed during isolation. Every validator call
+uses the budget. A run with `n` changesets makes at most `2n - 1` split checks,
+`n - 1` additional singleton checks, and one final check. Needing additional
+checks beyond the budget or failing the final check yields no candidate. The
+synthetic test matrix covers a bad singleton, an interaction across the two
+halves, and a final rerun that fails after the same combination previously passed.
+
 ## Limits of the first version
 
 Do not publish implementation details, credentials, configuration, logs,
