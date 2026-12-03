@@ -17,6 +17,7 @@ defmodule SymphonyElixir.GitHub.ReleasePublisher.FixtureTransport do
 
   @behaviour SymphonyElixir.GitHub.ReleasePublisher.Transport
 
+  alias SymphonyElixir.GitHub.BranchName
   alias SymphonyElixir.GitHub.ReleasePublisher
   alias SymphonyElixir.GitHub.ReleasePublisher.FixtureHTTP
 
@@ -38,7 +39,7 @@ defmodule SymphonyElixir.GitHub.ReleasePublisher.FixtureTransport do
     with %{repository: repo, target: target, base: base, head: head, tree: tree} = snapshot
          when map_size(snapshot) == 5 <- opts[:snapshot],
          %{candidate_namespace: namespace, ruleset_id: ruleset_id, actor_id: actor, credential_source: source} <- Map.new(opts),
-         true <- repository?(repo) and branch?(target) and branch?(namespace),
+         true <- repository?(repo) and BranchName.valid?(target) and BranchName.valid?(namespace),
          true <- target != namespace and not String.starts_with?(target, namespace <> "/"),
          true <- Enum.all?([base, head, tree], &sha?/1),
          true <- positive_integer?(ruleset_id) and positive_integer?(actor),
@@ -273,9 +274,5 @@ defmodule SymphonyElixir.GitHub.ReleasePublisher.FixtureTransport do
 
   defp repository?(value) do
     is_binary(value) and Regex.match?(~r/\A[A-Za-z0-9][A-Za-z0-9-]*\/[A-Za-z0-9_.-]*[A-Za-z0-9_-][A-Za-z0-9_.-]*\z/, value)
-  end
-
-  defp branch?(value) do
-    is_binary(value) and Regex.match?(~r/\A[A-Za-z0-9_][A-Za-z0-9_-]*(?:\/[A-Za-z0-9_][A-Za-z0-9_-]*)*\z/, value)
   end
 end

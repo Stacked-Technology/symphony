@@ -17,6 +17,7 @@ defmodule SymphonyElixir.GitHub.ReleasePublisher do
 
   use GenServer
 
+  alias SymphonyElixir.GitHub.BranchName
   alias SymphonyElixir.ReleaseCoordinator
 
   @behaviour ReleaseCoordinator.Publisher
@@ -62,7 +63,7 @@ defmodule SymphonyElixir.GitHub.ReleasePublisher do
 
     with %{repository: repo, target: target, candidate_namespace: namespace, actor_id: actor} <- settings,
          %{transport: {module, _}, journal: path} <- settings,
-         true <- repository?(repo) and branch?(target) and branch?(namespace),
+         true <- repository?(repo) and BranchName.valid?(target) and BranchName.valid?(namespace),
          false <- target == namespace or String.starts_with?(target, namespace <> "/"),
          true <- is_integer(actor) and actor > 0 and transport?(module),
          true <- is_binary(path) and Path.type(path) == :absolute do
@@ -247,6 +248,5 @@ defmodule SymphonyElixir.GitHub.ReleasePublisher do
   end
 
   defp repository?(value), do: is_binary(value) and Regex.match?(~r/\A[A-Za-z0-9][A-Za-z0-9-]*\/[A-Za-z0-9_.-]*[A-Za-z0-9_-][A-Za-z0-9_.-]*\z/, value)
-  defp branch?(value), do: is_binary(value) and Regex.match?(~r/\A[A-Za-z0-9_][A-Za-z0-9_-]*(?:\/[A-Za-z0-9_][A-Za-z0-9_-]*)*\z/, value)
   defp sha?(value), do: is_binary(value) and Regex.match?(~r/\A[0-9a-f]{40}\z/, value)
 end
