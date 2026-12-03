@@ -1,6 +1,7 @@
 defmodule SymphonyElixir.OperatorDeliveryAdaptersTest do
   use ExUnit.Case, async: true
 
+  alias SymphonyElixir.DeliveryCycle
   alias SymphonyElixir.{ExecutionRegistry, OperatorDeliveryAdapters, ValidationLeases, ValidationReceiptStore}
 
   @repo "example/project"
@@ -285,6 +286,65 @@ defmodule SymphonyElixir.OperatorDeliveryAdaptersTest do
     assert @withdrawn == subset_validate.(@scope, fixture.retained, :final)
     assert @withdrawn == subset_validate.(@scope, fixture.retained, :anything_else)
     refute_received {:archived, _}
+  end
+
+  @tag :tmp_dir
+  test "delivery cycle routes one real test failure and publishes only the freshly validated survivor", %{tmp_dir: root} do
+    fixture = managed_fixture(root)
+    config = managed_config(fixture)
+    original = fixture.combined
+    retained = fixture.retained
+    [good, broken] = original.changesets
+    owner = self()
+    {:ok, validate_subset} = OperatorDeliveryAdapters.isolation_validator(config)
+
+    changes = [
+      %{id: "good", commit: good, paths: ["app/other"], priority: 1, dependencies: []},
+      %{id: "broken", commit: broken, paths: ["app/actual"], priority: 0, dependencies: []}
+    ]
+
+    submissions = [
+      %{changeset: "good", issue_id: "A-1", worker_id: "agent-one"},
+      %{changeset: "broken", issue_id: "A-2", worker_id: "agent-two"}
+    ]
+
+    isolation = %{
+      max_validations: 12,
+      evidence: fn @scope, ^original -> {:ok, submissions, %{}} end,
+      validate: validate_subset,
+      record: fn @scope, ^original, routes ->
+        send(owner, {:recorded, routes})
+        :ok
+      end
+    }
+
+    adapters =
+      config
+      |> managed_adapters()
+      |> Map.merge(%{
+        load: fn @scope, _ -> {:ready, %{base: original.base, eligible: changes, completed: MapSet.new()}} end,
+        claim: fn @scope, intent ->
+          send(owner, {:claimed, intent})
+          :claimed
+        end,
+        publish: fn @scope, %{candidate: ^retained} -> {:accepted, @pull} end,
+        finish: fn @scope, %{candidate: ^retained}, {:accepted, @pull} -> :ok end,
+        failure_isolation: isolation
+      })
+
+    delivery = %{mode: :local_first, scope: @scope, batch_size: 2}
+    assert {:published, @pull} = DeliveryCycle.tick(delivery, adapters)
+    assert_receive {:recorded, [route]}
+    assert route.kind == :fails_alone
+    assert route.submission == Enum.at(submissions, 1)
+    assert route.log_ref == nil
+    assert_receive {:archived, %{outcome: :failed}}
+    assert_receive {:archived, %{outcome: :passed, key: probe_key}}
+    assert_receive {:archived, %{outcome: :failed}}
+    assert_receive {:archived, %{outcome: :passed, key: final_key}}
+    assert_receive {:claimed, %{candidate: ^retained, validation_key: ^final_key}}
+    assert final_key != probe_key
+    refute_received {:claimed, _}
   end
 
   @tag :tmp_dir
