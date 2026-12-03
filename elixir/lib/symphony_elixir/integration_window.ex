@@ -49,7 +49,7 @@ defmodule SymphonyElixir.IntegrationWindow do
 
   def valid_policy?(_), do: false
 
-  @spec decide([change()], policy(), availability()) :: window()
+  @spec decide(term(), term(), term()) :: window()
   def decide(changes, policy, %{now_ms: now, available_slots: slots})
       when is_list(changes) and is_integer(now) and is_integer(slots) and slots >= 0 do
     if valid_policy?(policy) and valid_changes?(changes, now) do
