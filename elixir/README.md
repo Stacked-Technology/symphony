@@ -472,3 +472,27 @@ credential read-only. Symphony captures and removes this separate variable
 before starting workers. Without it, the configured tracker key is used,
 so it must already have write access. Archive writes use Linear's official
 GraphQL endpoint and do not run against custom endpoints.
+
+### Optional active worker time receipts
+
+By default Symphony does not write per-issue work-time receipts. To enable them
+for a queue, set a dedicated directory in that queue's `WORKFLOW.md`:
+
+```yaml
+agent:
+  work_time_log_dir: ./private-work-time
+```
+
+Relative paths resolve beside that workflow file. Use a private directory
+outside all agent workspaces, with a different path for each queue. Each
+observed terminal Codex turn creates one local JSON file keyed by thread and
+turn ID. Sum `active_ms` by `issue_id` for per-issue totals. Receipts include
+UTC timestamps and an outcome, but no prompt, tool output, or error payload.
+
+The metric is **elapsed Codex turn time**, including tool execution, not CPU
+time, human labor, or a billing record. It excludes queue/retry wait, session
+setup, between-turn gaps, and post-turn integration. An approval-blocked turn
+ends when the approval request reaches Symphony. Timeouts, disconnected or
+interrupted runs without an observed terminal turn, and crashes can leave
+unmeasured work; the log does not estimate it. Previously written receipts
+survive restarts; nothing is sent to the tracker automatically.

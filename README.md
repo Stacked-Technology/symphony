@@ -59,3 +59,5 @@ This project is licensed under the [Apache License 2.0](LICENSE).
 On Linear, Symphony can also opt into archiving completed and canceled issues
 after a configurable delay. This preserves issue history and is off by default.
 See [the Elixir setup guide](elixir/README.md#optional-linear-issue-archiving).
+
+Queues can opt in to [per-issue Codex turn timing](elixir/README.md#optional-active-worker-time-receipts) without changing how workers are scheduled.

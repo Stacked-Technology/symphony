@@ -1279,7 +1279,7 @@ defmodule SymphonyElixir.AppServerTest do
             ;;
           4)
             printf '%s\\n' 'warning: this is stderr noise' >&2
-            printf '%s\\n' '{"method":"turn/completed"}'
+            printf '%s\\n' '{"method":"turn/completed","params":{"turn":{"status":"completed"}}}'
             exit 0
             ;;
           *)
@@ -1293,7 +1293,8 @@ defmodule SymphonyElixir.AppServerTest do
 
       write_workflow_file!(Workflow.workflow_file_path(),
         workspace_root: workspace_root,
-        codex_command: "#{codex_binary} app-server"
+        codex_command: "#{codex_binary} app-server",
+        work_time_log_dir: Path.join(test_root, "work-time")
       )
 
       issue = %Issue{
@@ -1318,6 +1319,12 @@ defmodule SymphonyElixir.AppServerTest do
       assert_received {:app_server_message, %{event: :turn_completed}}
       refute_received {:app_server_message, %{event: :malformed}}
       assert log =~ "Codex turn stream output: warning: this is stderr noise"
+      time_dir = Path.join(test_root, "work-time")
+      assert [file] = File.ls!(time_dir)
+      receipt = Path.join(time_dir, file) |> File.read!() |> Jason.decode!()
+      assert receipt["issue_identifier"] == "MT-92"
+      assert receipt["turn_id"] == "turn-92"
+      assert receipt["outcome"] == "completed"
     after
       File.rm_rf(test_root)
     end
