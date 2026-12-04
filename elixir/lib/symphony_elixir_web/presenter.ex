@@ -135,7 +135,7 @@ defmodule SymphonyElixirWeb.Presenter do
   end
 
   defp blocked_entry_payload(entry) do
-    %{
+    payload = %{
       issue_id: entry.issue_id,
       issue_identifier: entry.identifier,
       issue_url: Map.get(entry, :issue_url),
@@ -144,12 +144,16 @@ defmodule SymphonyElixirWeb.Presenter do
       worker_host: Map.get(entry, :worker_host),
       workspace_path: Map.get(entry, :workspace_path),
       session_id: entry.session_id,
-      operator_action: Map.get(entry, :operator_action, %{}),
       blocked_at: iso8601(entry.blocked_at),
       last_event: entry.last_codex_event,
       last_message: summarize_message(entry.last_codex_message),
       last_event_at: iso8601(entry.last_codex_timestamp)
     }
+
+    case Map.get(entry, :operator_action) do
+      %{blocker_id: _} = action -> Map.put(payload, :operator_action, action)
+      _ -> payload
+    end
   end
 
   defp running_issue_payload(running) do
