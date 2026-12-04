@@ -100,6 +100,7 @@ The agent should be able to talk to Linear, either via a configured Linear MCP s
 - Move status only when the matching quality bar is met.
 - Operate autonomously end-to-end unless blocked by missing requirements, secrets, or permissions.
 - Use the blocked-access escape hatch only for true external blockers (missing required tools/auth) after exhausting documented fallbacks.
+- If `symphony_report_blocker` is available, finish independent work first, then call it for a genuine operator dependency with a category and one short action. Do not include credentials, codes, or links. If the report is recorded, let Symphony hold the issue; otherwise follow the existing workpad instructions.
 
 ## Related skills
 
