@@ -96,7 +96,8 @@ defmodule SymphonyElixir.Codex.AppServer do
         DynamicTool.execute(tool, arguments, dynamic_tool_binding, issue: issue)
       end)
 
-    timing = WorkTime.start(Config.settings!().agent.work_time_log_dir)
+    agent = Config.settings!().agent
+    timing = WorkTime.start(agent.work_time_log_dir, agent.work_time_include_issue_details)
 
     case start_turn(port, thread_id, prompt, issue, workspace, approval_policy, turn_sandbox_policy, profile) do
       {:ok, turn_id} ->

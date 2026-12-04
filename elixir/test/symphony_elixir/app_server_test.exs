@@ -1326,6 +1326,7 @@ defmodule SymphonyElixir.AppServerTest do
       assert receipt["issue_title"] == "Capture stderr"
       assert receipt["turn_id"] == "turn-92"
       assert receipt["outcome"] == "completed"
+      refute Map.has_key?(receipt, "issue_details")
     after
       File.rm_rf(test_root)
     end

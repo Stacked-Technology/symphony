@@ -155,6 +155,7 @@ defmodule SymphonyElixir.Config.Schema do
       field(:max_concurrent_agents, :integer, default: 10)
       field(:prioritize_urgent_fast, :boolean, default: false)
       field(:work_time_log_dir, :string)
+      field(:work_time_include_issue_details, :boolean, default: false)
       field(:max_turns, :integer, default: 20)
       field(:max_retry_backoff_ms, :integer, default: 300_000)
       field(:max_concurrent_agents_by_state, :map, default: %{})
@@ -171,7 +172,8 @@ defmodule SymphonyElixir.Config.Schema do
           :max_retry_backoff_ms,
           :max_concurrent_agents_by_state,
           :prioritize_urgent_fast,
-          :work_time_log_dir
+          :work_time_log_dir,
+          :work_time_include_issue_details
         ],
         empty_values: []
       )

@@ -480,16 +480,35 @@ for a queue, set a dedicated directory in that queue's `WORKFLOW.md`:
 
 ```yaml
 agent:
-  work_time_log_dir: ./private-work-time
+  work_time_log_dir: ~/Documents/Symphony Work Logs/client-queue
+  work_time_include_issue_details: false
 ```
 
 Relative paths resolve beside that workflow file. Use a private directory
 outside all agent workspaces, with a different path for each queue. Each
 observed terminal Codex turn creates one local JSON file keyed by thread and
 turn ID. Sum `active_ms` by `issue_id` for per-issue totals. Receipts include
-the issue title as seen during the turn, UTC timestamps, and outcome, but no
-issue description, prompt, tool output, or error payload. Records are separate
-from Linear, so archiving or renaming a task does not alter them.
+the issue title as seen during the turn, UTC timestamps, and outcome. Records
+are separate from the tracker, so archiving or renaming a task does not alter
+them. Only set `work_time_include_issue_details: true` if you also want a private
+snapshot of the description, tracked status, priority, labels, URL, branch,
+assignee, dependencies, and tracker timestamps already available to Symphony.
+It is off by default and does nothing without a log directory. Neither mode
+fetches extra tracker data such as comments or attachments, or records agent
+prompts, tool output, or error payloads.
+
+For a spreadsheet-friendly summary per issue, from the repository root run:
+
+```sh
+python3 tools/work_time_report.py "$HOME/Documents/Symphony Work Logs/client-queue" \
+  --from 2026-11-01 --through 2026-11-30 > measured-agent-time.csv
+```
+
+Dates are optional, inclusive, and based on the UTC day the turn ended. The CSV
+does not include issue descriptions; keep it private too if task titles are
+sensitive. Review it alongside exact task history and work delivered before
+deciding what, if anything, to bill. This feature does not calculate charges
+or send invoices.
 
 The metric is **elapsed Codex turn time**, including tool execution, not CPU
 time, human labor, or a billing record. It excludes queue/retry wait, session

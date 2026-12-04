@@ -35,6 +35,7 @@ agent:
   max_concurrent_agents: 10
   max_turns: 20
   # work_time_log_dir: ./private-work-time  # Optional; use a private directory per queue.
+  # work_time_include_issue_details: false  # Separate opt-in for description and tracker metadata.
 codex:
   command: codex --config shell_environment_policy.inherit=all --config 'model="gpt-5.5"' --config model_reasoning_effort=xhigh app-server
   approval_policy: never

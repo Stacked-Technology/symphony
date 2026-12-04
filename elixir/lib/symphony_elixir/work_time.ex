@@ -6,20 +6,34 @@ defmodule SymphonyElixir.WorkTime do
   require Logger
   alias SymphonyElixir.Workflow
 
-  @type timer :: nil | {Path.t(), DateTime.t(), integer()}
+  @issue_detail_fields [
+    # Keep provider-internal references and payloads out of the receipt.
+    :description,
+    :priority,
+    :state,
+    :branch_name,
+    :url,
+    :assignee_id,
+    :blocked_by,
+    :labels,
+    :created_at,
+    :updated_at
+  ]
 
-  @spec start(Path.t() | nil) :: timer()
-  def start(nil), do: nil
+  @type timer :: nil | {Path.t(), DateTime.t(), integer(), boolean()}
 
-  def start(dir) when is_binary(dir) do
+  @spec start(Path.t() | nil, boolean()) :: timer()
+  def start(nil, _include_details), do: nil
+
+  def start(dir, include_details) when is_binary(dir) do
     workflow_dir = Workflow.workflow_file_path() |> Path.expand() |> Path.dirname()
-    {Path.expand(dir, workflow_dir), DateTime.utc_now(), System.monotonic_time(:millisecond)}
+    {Path.expand(dir, workflow_dir), DateTime.utc_now(), System.monotonic_time(:millisecond), include_details}
   end
 
   @spec finish(timer(), map(), String.t(), String.t(), term()) :: :ok
   def finish(nil, _issue, _thread_id, _turn_id, _result), do: :ok
 
-  def finish({dir, started_at, tick}, issue, thread_id, turn_id, result) do
+  def finish({dir, started_at, tick, include_details}, issue, thread_id, turn_id, result) do
     case outcome(result) do
       nil ->
         :ok
@@ -39,9 +53,12 @@ defmodule SymphonyElixir.WorkTime do
         }
 
         key = :crypto.hash(:sha256, Jason.encode!([thread_id, turn_id])) |> Base.encode16(case: :lower)
-        persist(dir, key, receipt)
+        persist(dir, key, with_issue_details(receipt, issue, include_details))
     end
   end
+
+  defp with_issue_details(receipt, issue, true), do: Map.put(receipt, :issue_details, Map.take(issue, @issue_detail_fields))
+  defp with_issue_details(receipt, _issue, _disabled), do: receipt
 
   defp outcome({:ok, :turn_completed, "failed"}), do: "failed"
   defp outcome({:ok, :turn_completed, "interrupted"}), do: "cancelled"

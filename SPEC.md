@@ -456,6 +456,9 @@ Fields:
   - Default: unset; per-turn receipts are disabled.
   - When set, writes one local receipt per observed terminal turn, excluding queue and retry wait.
   - Relative paths resolve beside the workflow; use a separate private directory per queue.
+- `work_time_include_issue_details` (boolean, fork extension)
+  - Default: `false`; detailed tracker snapshots are an additional queue-level opt-in.
+  - Has no effect unless a work-time log directory is configured.
 - `max_retry_backoff_ms` (integer)
   - Default: `300000` (5 minutes)
   - Changes SHOULD be re-applied at runtime and affect future retry scheduling.
