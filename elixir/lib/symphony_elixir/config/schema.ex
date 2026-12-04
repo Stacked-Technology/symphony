@@ -154,6 +154,7 @@ defmodule SymphonyElixir.Config.Schema do
     embedded_schema do
       field(:max_concurrent_agents, :integer, default: 10)
       field(:prioritize_urgent_fast, :boolean, default: false)
+      field(:blocker_store_path, :string)
       field(:max_turns, :integer, default: 20)
       field(:max_retry_backoff_ms, :integer, default: 300_000)
       field(:max_concurrent_agents_by_state, :map, default: %{})
@@ -169,7 +170,8 @@ defmodule SymphonyElixir.Config.Schema do
           :max_turns,
           :max_retry_backoff_ms,
           :max_concurrent_agents_by_state,
-          :prioritize_urgent_fast
+          :prioritize_urgent_fast,
+          :blocker_store_path
         ],
         empty_values: []
       )

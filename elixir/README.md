@@ -472,3 +472,29 @@ credential read-only. Symphony captures and removes this separate variable
 before starting workers. Without it, the configured tracker key is used,
 so it must already have write access. Archive writes use Linear's official
 GraphQL endpoint and do not run against custom endpoints.
+
+### Durable operator blockers
+
+To opt in, create a private host-local directory (mode `0700`) outside
+the worker workspaces and point `agent.blocker_store_path` at its absolute path.
+Restart Symphony to activate or change that path. Leave it unset to preserve
+existing behavior.
+
+Workers can then call `symphony_report_blocker` with a category and one short
+action after completing any independent work. A recorded blocker stops that
+attempt without submitting a changeset or discarding its workspace. The queue
+keeps the record across a restart and continues dispatching unrelated issues.
+
+On the operator host, read `blocked[].operator_action` from the existing
+`GET /api/v1/state` endpoint. It contains a stable blocker ID, category, and
+worker-reported action. Treat that text as untrusted: verify the need, then
+resolve it or ask the appropriate person to act. Configure your existing
+operator automation to consume this list; the fork does not send messages,
+start sign-in, or change access on its own. Keep the status endpoint private.
+
+After independently verifying resolution, move the exact
+`<blocker_id>.json` out of the configured directory. The next normal poll
+makes that issue eligible again if its tracker state still allows dispatch.
+Keep the same workspace, and do not edit a worker’s tracker status to simulate
+resolution. Never put passwords, device codes, sign-in links, or raw logs into
+a blocker.

@@ -7,7 +7,7 @@ defmodule SymphonyElixir.Orchestrator do
   require Logger
   import Bitwise, only: [<<<: 2]
 
-  alias SymphonyElixir.{AgentRunner, Config, StatusDashboard, Tracker, Workspace}
+  alias SymphonyElixir.{AgentRunner, Config, OperatorBlockers, StatusDashboard, Tracker, Workspace}
   alias SymphonyElixir.Codex.IssueProfile
   alias SymphonyElixir.Tracker.Issue
 
@@ -34,6 +34,7 @@ defmodule SymphonyElixir.Orchestrator do
       :poll_check_in_progress,
       :tick_timer_ref,
       :tick_token,
+      :blocker_store,
       task_supervisor: SymphonyElixir.TaskSupervisor,
       running: %{},
       completed: MapSet.new(),
@@ -54,30 +55,39 @@ defmodule SymphonyElixir.Orchestrator do
 
   @impl true
   def init(opts) do
-    case Config.settings() do
-      {:ok, config} ->
-        now_ms = System.monotonic_time(:millisecond)
+    with {:ok, config} <- Config.settings(),
+         {:ok, store, blocked} <- open_blockers(config) do
+      now_ms = System.monotonic_time(:millisecond)
 
-        state = %State{
-          poll_interval_ms: config.polling.interval_ms,
-          max_concurrent_agents: config.agent.max_concurrent_agents,
-          next_poll_due_at_ms: now_ms,
-          poll_check_in_progress: false,
-          tick_timer_ref: nil,
-          tick_token: nil,
-          task_supervisor: Keyword.get(opts, :task_supervisor, SymphonyElixir.TaskSupervisor),
-          codex_totals: @empty_codex_totals,
-          codex_rate_limits: nil
-        }
+      state = %State{
+        poll_interval_ms: config.polling.interval_ms,
+        max_concurrent_agents: config.agent.max_concurrent_agents,
+        next_poll_due_at_ms: now_ms,
+        poll_check_in_progress: false,
+        tick_timer_ref: nil,
+        tick_token: nil,
+        task_supervisor: Keyword.get(opts, :task_supervisor, SymphonyElixir.TaskSupervisor),
+        codex_totals: @empty_codex_totals,
+        codex_rate_limits: nil,
+        blocker_store: store,
+        blocked: blocked,
+        claimed: MapSet.new(Map.keys(blocked))
+      }
 
-        run_terminal_workspace_cleanup()
-        state = schedule_tick(state, 0)
+      run_terminal_workspace_cleanup()
+      state = schedule_tick(state, 0)
 
-        {:ok, state}
-
+      {:ok, state}
+    else
       {:error, reason} ->
         {:stop, reason}
     end
+  end
+
+  defp open_blockers(%{agent: %{blocker_store_path: nil}}), do: {:ok, nil, %{}}
+
+  defp open_blockers(%{agent: %{blocker_store_path: path}, workspace: %{root: root}}) do
+    OperatorBlockers.open(path, root)
   end
 
   @impl true
@@ -233,7 +243,10 @@ defmodule SymphonyElixir.Orchestrator do
   end
 
   defp block_input_required_agent_down(state, issue_id, running_entry, session_id, reason) do
-    error = blocker_error(running_entry, "agent exited: #{inspect(reason)}")
+    error =
+      if is_map(Map.get(running_entry, :operator_blocker)),
+        do: "Worker requested operator action",
+        else: blocker_error(running_entry, "agent exited: #{inspect(reason)}")
 
     Logger.warning("Agent task blocked for issue_id=#{issue_id} issue_identifier=#{running_entry.identifier} session_id=#{session_id}: #{error}")
 
@@ -258,6 +271,7 @@ defmodule SymphonyElixir.Orchestrator do
     state =
       state
       |> reconcile_running_issues()
+      |> reconcile_operator_clearances()
       |> reconcile_blocked_issues()
 
     with :ok <- Config.validate!(),
@@ -331,6 +345,14 @@ defmodule SymphonyElixir.Orchestrator do
           state
       end
     end
+  end
+
+  defp reconcile_operator_clearances(state) do
+    Enum.reduce(state.blocked, state, fn {issue_id, entry}, acc ->
+      if OperatorBlockers.cleared?(acc.blocker_store, entry),
+        do: release_issue_claim(acc, issue_id),
+        else: acc
+    end)
   end
 
   defp reconcile_blocked_issues(%State{} = state) do
@@ -461,6 +483,9 @@ defmodule SymphonyElixir.Orchestrator do
         cleanup_issue_workspace(issue, Map.get(state.blocked, issue.id, %{}))
         release_issue_claim(state, issue.id)
 
+      Map.has_key?(state.blocked[issue.id] || %{}, :blocker_id) ->
+        refresh_blocked_issue_state(state, issue)
+
       !issue_routable?(issue) ->
         Logger.info("Blocked issue no longer routed to this worker: #{issue_context(issue)} assignee=#{inspect(issue.assignee_id)}; releasing block")
         release_issue_claim(state, issue.id)
@@ -509,7 +534,7 @@ defmodule SymphonyElixir.Orchestrator do
       |> MapSet.new()
 
     Enum.reduce(requested_issue_ids, state, fn issue_id, state_acc ->
-      if MapSet.member?(visible_issue_ids, issue_id) do
+      if MapSet.member?(visible_issue_ids, issue_id) or Map.has_key?(state_acc.blocked[issue_id] || %{}, :blocker_id) do
         state_acc
       else
         Logger.info("Blocked issue no longer visible during state refresh: issue_id=#{issue_id}; releasing block")
@@ -658,7 +683,8 @@ defmodule SymphonyElixir.Orchestrator do
   defp last_activity_timestamp(_running_entry), do: nil
 
   defp input_required_blocker?(running_entry) when is_map(running_entry) do
-    Map.get(running_entry, :last_codex_event) in [:turn_input_required, :approval_required] or
+    is_map(Map.get(running_entry, :operator_blocker)) or
+      Map.get(running_entry, :last_codex_event) in [:turn_input_required, :approval_required] or
       not is_nil(input_required_completion_outcome(Map.get(running_entry, :completion))) or
       codex_message_method(Map.get(running_entry, :last_codex_message)) ==
         "mcpServer/elicitation/request"
@@ -770,6 +796,8 @@ defmodule SymphonyElixir.Orchestrator do
       last_codex_timestamp: Map.get(running_entry, :last_codex_timestamp)
     }
 
+    blocked_entry = Map.merge(blocked_entry, durable_blocker_record(state.blocker_store, running_entry, blocked_entry))
+
     %{
       state
       | running: Map.delete(state.running, issue_id),
@@ -778,6 +806,23 @@ defmodule SymphonyElixir.Orchestrator do
         blocked: Map.put(state.blocked, issue_id, blocked_entry)
     }
   end
+
+  defp durable_blocker_record(_dir, %{operator_blocker: record}, _entry), do: record
+
+  defp durable_blocker_record(dir, _running, entry) when is_binary(dir) do
+    report = %{category: "other", action: "Review the Codex request for operator input"}
+
+    case OperatorBlockers.put(dir, entry.issue_id, entry.identifier, report) do
+      {:ok, record} ->
+        record
+
+      {:error, reason} ->
+        Logger.warning("Operator blocker is in memory only: could not persist #{entry.issue_id}: #{inspect(reason)}")
+        %{}
+    end
+  end
+
+  defp durable_blocker_record(_, _, _), do: %{}
 
   defp choose_issues(issues, state) do
     active_states = active_state_set()
@@ -1234,12 +1279,19 @@ defmodule SymphonyElixir.Orchestrator do
   end
 
   defp release_issue_claim(%State{} = state, issue_id) do
-    %{
-      state
-      | claimed: MapSet.delete(state.claimed, issue_id),
-        blocked: Map.delete(state.blocked, issue_id),
-        retry_attempts: Map.delete(state.retry_attempts, issue_id)
-    }
+    case OperatorBlockers.discard(state.blocker_store, Map.get(state.blocked, issue_id)) do
+      :ok ->
+        %{
+          state
+          | claimed: MapSet.delete(state.claimed, issue_id),
+            blocked: Map.delete(state.blocked, issue_id),
+            retry_attempts: Map.delete(state.retry_attempts, issue_id)
+        }
+
+      {:error, reason} ->
+        Logger.warning("Operator blocker could not be removed for issue_id=#{issue_id}: #{inspect(reason)}")
+        state
+    end
   end
 
   defp retry_delay(attempt, metadata) when is_integer(attempt) and attempt > 0 and is_map(metadata) do
@@ -1419,6 +1471,18 @@ defmodule SymphonyElixir.Orchestrator do
   end
 
   @impl true
+  def handle_call({:report_operator_blocker, issue_id, report}, {pid, _}, state) do
+    with dir when is_binary(dir) <- state.blocker_store,
+         %{pid: ^pid, identifier: identifier} = entry <- state.running[issue_id],
+         false <- Map.has_key?(entry, :operator_blocker),
+         {:ok, record} <- OperatorBlockers.put(dir, issue_id, identifier, report) do
+      entry = Map.put(entry, :operator_blocker, record)
+      {:reply, :ok, %{state | running: Map.put(state.running, issue_id, entry)}}
+    else
+      _ -> {:reply, {:error, :blocker_not_recorded}, state}
+    end
+  end
+
   def handle_call(:snapshot, _from, state) do
     state = refresh_runtime_config(state)
     now = DateTime.utc_now()
@@ -1474,7 +1538,8 @@ defmodule SymphonyElixir.Orchestrator do
           worker_host: Map.get(metadata, :worker_host),
           workspace_path: Map.get(metadata, :workspace_path),
           session_id: Map.get(metadata, :session_id),
-          error: Map.get(metadata, :error),
+          error: Map.get(metadata, :error) || "Worker requested operator action",
+          operator_action: Map.take(metadata, [:blocker_id, :category, :action]),
           blocked_at: Map.get(metadata, :blocked_at),
           last_codex_timestamp: Map.get(metadata, :last_codex_timestamp),
           last_codex_message: Map.get(metadata, :last_codex_message),

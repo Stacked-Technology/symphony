@@ -33,6 +33,7 @@ hooks:
     cd elixir && mise exec -- mix workspace.before_remove
 agent:
   max_concurrent_agents: 10
+  # blocker_store_path: /absolute/private/operator-blockers
   max_turns: 20
 codex:
   command: codex --config shell_environment_policy.inherit=all --config 'model="gpt-5.5"' --config model_reasoning_effort=xhigh app-server

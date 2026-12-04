@@ -32,7 +32,7 @@ defmodule SymphonyElixir.AgentRunner do
       end
 
     case result do
-      :ok ->
+      result when result in [:ok, {:error, :operator_blocked}] ->
         :ok
 
       {:error, reason} ->
@@ -115,7 +115,8 @@ defmodule SymphonyElixir.AgentRunner do
              app_session,
              prompt,
              issue,
-             on_message: codex_message_handler(codex_update_recipient, issue)
+             on_message: codex_message_handler(codex_update_recipient, issue),
+             report_blocker: operator_reporter(codex_update_recipient, issue)
            ) do
       Logger.info("Completed agent run for #{issue_context(issue)} session_id=#{turn_session[:session_id]} workspace=#{workspace} turn=#{turn_number}/#{max_turns}")
 
@@ -147,6 +148,12 @@ defmodule SymphonyElixir.AgentRunner do
       end
     end
   end
+
+  defp operator_reporter(pid, issue) when is_pid(pid) do
+    fn report -> GenServer.call(pid, {:report_operator_blocker, issue.id, report}) end
+  end
+
+  defp operator_reporter(_, _), do: nil
 
   defp build_turn_prompt(issue, opts, 1, _max_turns), do: PromptBuilder.build_prompt(issue, opts)
 
