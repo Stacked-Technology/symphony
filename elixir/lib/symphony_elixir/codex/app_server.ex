@@ -93,7 +93,11 @@ defmodule SymphonyElixir.Codex.AppServer do
 
     tool_executor =
       Keyword.get(opts, :tool_executor, fn tool, arguments ->
-        DynamicTool.execute(tool, arguments, dynamic_tool_binding, issue: issue)
+        if tool == SymphonyElixir.OperatorBlockers.tool_name() && is_function(opts[:report_blocker], 1) do
+          report_operator_blocker(arguments, opts[:report_blocker])
+        else
+          DynamicTool.execute(tool, arguments, dynamic_tool_binding, issue: issue)
+        end
       end)
 
     agent = Config.settings!().agent
@@ -547,6 +551,9 @@ defmodule SymphonyElixir.Codex.AppServer do
 
         {:error, {:turn_input_required, payload}}
 
+      :operator_blocked ->
+        {:error, :operator_blocked}
+
       :approved ->
         receive_loop(port, on_message, timeout_ms, "", tool_executor, auto_approve_requests)
 
@@ -622,26 +629,25 @@ defmodule SymphonyElixir.Codex.AppServer do
     tool_name = tool_call_name(params)
     arguments = tool_call_arguments(params)
 
-    result =
-      tool_name
-      |> tool_executor.(arguments)
-      |> normalize_dynamic_tool_result()
+    case tool_executor.(tool_name, arguments) do
+      :operator_blocked ->
+        send_message(port, %{"id" => id, "result" => %{"success" => true, "contentItems" => []}})
+        :operator_blocked
 
-    send_message(port, %{
-      "id" => id,
-      "result" => result
-    })
+      response ->
+        result = normalize_dynamic_tool_result(response)
+        send_message(port, %{"id" => id, "result" => result})
 
-    event =
-      case result do
-        %{"success" => true} -> :tool_call_completed
-        _ when is_nil(tool_name) -> :unsupported_tool_call
-        _ -> :tool_call_failed
-      end
+        event =
+          case result do
+            %{"success" => true} -> :tool_call_completed
+            _ when is_nil(tool_name) -> :unsupported_tool_call
+            _ -> :tool_call_failed
+          end
 
-    emit_message(on_message, event, %{payload: payload, raw: payload_string}, metadata)
-
-    :approved
+        emit_message(on_message, event, %{payload: payload, raw: payload_string}, metadata)
+        :approved
+    end
   end
 
   defp maybe_handle_approval_request(
@@ -743,6 +749,15 @@ defmodule SymphonyElixir.Codex.AppServer do
          _auto_approve_requests
        ) do
     :unhandled
+  end
+
+  defp report_operator_blocker(arguments, reporter) do
+    with {:ok, report} <- SymphonyElixir.OperatorBlockers.parse(arguments),
+         :ok <- reporter.(report) do
+      :operator_blocked
+    else
+      _ -> %{"success" => false, "output" => "Blocker could not be recorded. Do not report it as queued."}
+    end
   end
 
   defp normalize_dynamic_tool_result(%{"success" => success} = result) when is_boolean(success) do

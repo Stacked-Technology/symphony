@@ -33,6 +33,7 @@ hooks:
     cd elixir && mise exec -- mix workspace.before_remove
 agent:
   max_concurrent_agents: 10
+  # blocker_store_path: /absolute/private/operator-blockers
   max_turns: 20
   # work_time_log_dir: ./private-work-time  # Optional; use a private directory per queue.
   # work_time_include_issue_details: false  # Separate opt-in for description and tracker metadata.
@@ -101,6 +102,7 @@ The agent should be able to talk to Linear, either via a configured Linear MCP s
 - Move status only when the matching quality bar is met.
 - Operate autonomously end-to-end unless blocked by missing requirements, secrets, or permissions.
 - Use the blocked-access escape hatch only for true external blockers (missing required tools/auth) after exhausting documented fallbacks.
+- If `symphony_report_blocker` is available, finish independent work first, then call it for a genuine operator dependency with a category and one short action. Do not include credentials, codes, or links. If the report is recorded, let Symphony hold the issue; otherwise follow the existing workpad instructions.
 
 ## Related skills
 
