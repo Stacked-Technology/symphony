@@ -1323,6 +1323,7 @@ defmodule SymphonyElixir.AppServerTest do
       assert [file] = File.ls!(time_dir)
       receipt = Path.join(time_dir, file) |> File.read!() |> Jason.decode!()
       assert receipt["issue_identifier"] == "MT-92"
+      assert receipt["issue_title"] == "Capture stderr"
       assert receipt["turn_id"] == "turn-92"
       assert receipt["outcome"] == "completed"
     after

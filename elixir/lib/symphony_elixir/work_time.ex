@@ -29,6 +29,7 @@ defmodule SymphonyElixir.WorkTime do
           schema_version: 1,
           issue_id: Map.get(issue, :id),
           issue_identifier: Map.get(issue, :identifier),
+          issue_title: Map.get(issue, :title),
           thread_id: thread_id,
           turn_id: turn_id,
           started_at: DateTime.to_iso8601(started_at),

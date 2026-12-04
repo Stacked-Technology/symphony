@@ -487,7 +487,9 @@ Relative paths resolve beside that workflow file. Use a private directory
 outside all agent workspaces, with a different path for each queue. Each
 observed terminal Codex turn creates one local JSON file keyed by thread and
 turn ID. Sum `active_ms` by `issue_id` for per-issue totals. Receipts include
-UTC timestamps and an outcome, but no prompt, tool output, or error payload.
+the issue title as seen during the turn, UTC timestamps, and outcome, but no
+issue description, prompt, tool output, or error payload. Records are separate
+from Linear, so archiving or renaming a task does not alter them.
 
 The metric is **elapsed Codex turn time**, including tool execution, not CPU
 time, human labor, or a billing record. It excludes queue/retry wait, session

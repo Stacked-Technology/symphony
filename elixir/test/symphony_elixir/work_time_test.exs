@@ -15,7 +15,7 @@ defmodule SymphonyElixir.WorkTimeTest do
   end
 
   test "each terminal turn has one durable receipt, without prompts or error payloads", %{tmp_dir: dir} do
-    issue = %{id: "issue-id", identifier: "TEAM-1", description: "private"}
+    issue = %{id: "issue-id", identifier: "TEAM-1", title: "Test task", description: "private"}
     timer = {dir, ~U[2026-12-04 00:00:00Z], System.monotonic_time(:millisecond) - 1250}
     assert :ok = WorkTime.finish(timer, issue, "thread", "turn-1", {:ok, :turn_completed, "completed"})
     assert :ok = WorkTime.finish(timer, issue, "thread", "turn-1", {:error, {:turn_failed, "duplicate"}})
@@ -39,7 +39,7 @@ defmodule SymphonyElixir.WorkTimeTest do
 
     assert Enum.all?(receipts, fn receipt ->
              receipt["issue_identifier"] == "TEAM-1" and receipt["issue_id"] == "issue-id" and
-               receipt["active_ms"] >= 1250 and not String.contains?(Jason.encode!(receipt), "private")
+               receipt["issue_title"] == "Test task" and receipt["active_ms"] >= 1250 and not String.contains?(Jason.encode!(receipt), "private")
            end)
   end
 
