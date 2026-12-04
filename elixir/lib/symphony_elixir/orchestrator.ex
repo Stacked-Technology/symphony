@@ -721,8 +721,6 @@ defmodule SymphonyElixir.Orchestrator do
       fallback
   end
 
-  defp blocker_error(_running_entry, fallback), do: fallback
-
   defp codex_event_blocker_error(:turn_input_required), do: "codex turn requires operator input"
   defp codex_event_blocker_error(:approval_required), do: "codex turn requires approval"
   defp codex_event_blocker_error(_event), do: nil
