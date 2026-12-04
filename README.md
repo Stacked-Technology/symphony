@@ -62,3 +62,5 @@ See [the Elixir setup guide](elixir/README.md#optional-linear-issue-archiving).
 
 Opt-in [durable operator blockers](elixir/README.md#durable-operator-blockers)
 let workers hand off human-only work without occupying a worker slot.
+
+Queues can opt in to [per-issue Codex turn timing](elixir/README.md#optional-active-worker-time-receipts) without changing how workers are scheduled.

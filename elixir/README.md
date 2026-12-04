@@ -498,3 +498,48 @@ makes that issue eligible again if its tracker state still allows dispatch.
 Keep the same workspace, and do not edit a worker’s tracker status to simulate
 resolution. Never put passwords, device codes, sign-in links, or raw logs into
 a blocker.
+
+### Optional active worker time receipts
+
+By default Symphony does not write per-issue work-time receipts. To enable them
+for a queue, set a dedicated directory in that queue's `WORKFLOW.md`:
+
+```yaml
+agent:
+  work_time_log_dir: ~/Documents/Symphony Work Logs/client-queue
+  work_time_include_issue_details: false
+```
+
+Relative paths resolve beside that workflow file. Use a private directory
+outside all agent workspaces, with a different path for each queue. Each
+observed terminal Codex turn creates one local JSON file keyed by thread and
+turn ID. Sum `active_ms` by `issue_id` for per-issue totals. Receipts include
+the issue title as seen during the turn, UTC timestamps, and outcome. Records
+are separate from the tracker, so archiving or renaming a task does not alter
+them. Only set `work_time_include_issue_details: true` if you also want a private
+snapshot of the description, tracked status, priority, labels, URL, branch,
+assignee, dependencies, and tracker timestamps already available to Symphony.
+It is off by default and does nothing without a log directory. Neither mode
+fetches extra tracker data such as comments or attachments, or records agent
+prompts, tool output, or error payloads.
+
+For a spreadsheet-friendly summary per issue, from the repository root run:
+
+```sh
+python3 tools/work_time_report.py "$HOME/Documents/Symphony Work Logs/client-queue" \
+  --from 2026-11-01 --through 2026-11-30 > measured-agent-time.csv
+```
+
+Dates are optional, inclusive, and based on the UTC day the turn ended. The CSV
+does not include issue descriptions; keep it private too if task titles are
+sensitive. Review it alongside exact task history and work delivered before
+deciding what, if anything, to bill. This feature does not calculate charges
+or send invoices.
+
+The metric is **elapsed Codex turn time**, including tool execution, not CPU
+time, human labor, or a billing record. It excludes queue/retry wait, session
+setup, between-turn gaps, and post-turn integration. An approval-blocked turn
+ends when the approval request reaches Symphony. Timeouts, disconnected or
+interrupted runs without an observed terminal turn, and crashes can leave
+unmeasured work; the log does not estimate it. Previously written receipts
+survive restarts; nothing is sent to the tracker automatically.

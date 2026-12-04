@@ -5,7 +5,7 @@ defmodule SymphonyElixir.Codex.AppServer do
 
   require Logger
   alias SymphonyElixir.Codex.{DynamicTool, IssueProfile}
-  alias SymphonyElixir.{Config, PathSafety, SSH}
+  alias SymphonyElixir.{Config, PathSafety, SSH, WorkTime}
 
   @initialize_id 1
   @thread_start_id 2
@@ -100,6 +100,9 @@ defmodule SymphonyElixir.Codex.AppServer do
         end
       end)
 
+    agent = Config.settings!().agent
+    timing = WorkTime.start(agent.work_time_log_dir, agent.work_time_include_issue_details)
+
     case start_turn(port, thread_id, prompt, issue, workspace, approval_policy, turn_sandbox_policy, profile) do
       {:ok, turn_id} ->
         session_id = "#{thread_id}-#{turn_id}"
@@ -116,8 +119,11 @@ defmodule SymphonyElixir.Codex.AppServer do
           metadata
         )
 
-        case await_turn_completion(port, on_message, tool_executor, auto_approve_requests) do
-          {:ok, result} ->
+        result = await_turn_completion(port, on_message, tool_executor, auto_approve_requests)
+        WorkTime.finish(timing, issue, thread_id, turn_id, result)
+
+        case result do
+          {:ok, result, _status} ->
             Logger.info("Codex session completed for #{issue_context(issue)} session_id=#{session_id}")
 
             {:ok,
@@ -425,7 +431,8 @@ defmodule SymphonyElixir.Codex.AppServer do
     case Jason.decode(payload_string) do
       {:ok, %{"method" => "turn/completed"} = payload} ->
         emit_turn_event(on_message, :turn_completed, payload, payload_string, port, payload)
-        {:ok, :turn_completed}
+
+        {:ok, :turn_completed, completion_status(payload)}
 
       {:ok, %{"method" => "turn/failed", "params" => _} = payload} ->
         emit_turn_event(
@@ -495,6 +502,9 @@ defmodule SymphonyElixir.Codex.AppServer do
         receive_loop(port, on_message, timeout_ms, "", tool_executor, auto_approve_requests)
     end
   end
+
+  defp completion_status(%{"params" => %{"turn" => %{"status" => status}}}), do: status
+  defp completion_status(_payload), do: nil
 
   defp emit_turn_event(on_message, event, payload, payload_string, port, payload_details) do
     emit_message(
