@@ -14,7 +14,7 @@ defmodule SymphonyElixir.GitHub.OperatorCli do
 
   use GenServer
 
-  alias SymphonyElixir.GitHub.BranchName
+  alias SymphonyElixir.GitHub.{BranchName, RequestLog}
 
   @env "/usr/bin/env"
   @max_output 1_048_576
@@ -165,6 +165,7 @@ defmodule SymphonyElixir.GitHub.OperatorCli do
 
   defp invoke(state, method, path, fields) do
     args = state.argv ++ ["--method", method] ++ @headers ++ [path] ++ fields
+    RequestLog.rest(:operator_cli, method, path)
 
     case state.runner.(@env, args, state.timeout) do
       {:ok, data} when is_binary(data) and byte_size(data) <= @max_output ->

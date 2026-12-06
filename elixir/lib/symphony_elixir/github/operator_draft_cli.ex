@@ -10,7 +10,7 @@ defmodule SymphonyElixir.GitHub.OperatorDraftCli do
 
   use GenServer
 
-  alias SymphonyElixir.GitHub.{BranchName, ReleasePublisher}
+  alias SymphonyElixir.GitHub.{BranchName, ReleasePublisher, RequestLog}
 
   @env "/usr/bin/env"
   @max_output 1_048_576
@@ -150,6 +150,7 @@ defmodule SymphonyElixir.GitHub.OperatorDraftCli do
 
   defp invoke(state, method, path, fields) do
     args = state.argv ++ ["--method", method] ++ @headers ++ [path] ++ fields
+    RequestLog.rest(:operator_draft_cli, method, path)
 
     case state.runner.(@env, args, state.timeout) do
       {:ok, data} when is_binary(data) and byte_size(data) <= @max_output ->

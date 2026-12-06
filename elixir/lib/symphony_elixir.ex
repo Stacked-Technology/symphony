@@ -20,6 +20,7 @@ defmodule SymphonyElixir.Application do
   use Application
 
   alias SymphonyElixir.{DeliveryBoot, OperatorDeliveryRuntime}
+  alias SymphonyElixir.GitHub.RequestLog
 
   @dialyzer {:nowarn_function, start_burrito_cli: 0}
 
@@ -64,6 +65,7 @@ defmodule SymphonyElixir.Application do
 
   @impl true
   def stop(_state) do
+    :ok = RequestLog.close()
     SymphonyElixir.StatusDashboard.render_offline_status()
     :ok
   end

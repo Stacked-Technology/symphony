@@ -7,7 +7,7 @@ defmodule SymphonyElixir.GitHub.OperatorReadyCli do
   """
   use GenServer
 
-  alias SymphonyElixir.GitHub.BranchName
+  alias SymphonyElixir.GitHub.{BranchName, RequestLog}
 
   @env "/usr/bin/env"
   @max_output 1_048_576
@@ -152,6 +152,8 @@ defmodule SymphonyElixir.GitHub.OperatorReadyCli do
   defp exact_node(_, _), do: nil
 
   defp mutate(%{scope: %{actor_id: actor}} = state, vars) do
+    RequestLog.rest(:operator_ready_cli, "GET", "/user")
+
     case invoke(state, ["--method", "GET", "/user"]) do
       {:ok, %{"id" => ^actor}} -> graphql(state, @mutation, vars)
       {:error, :timeout} = timeout -> timeout
@@ -161,6 +163,7 @@ defmodule SymphonyElixir.GitHub.OperatorReadyCli do
 
   defp graphql(state, document, vars) do
     fields = Enum.flat_map(Enum.sort(vars), &variable_args/1)
+    RequestLog.ready_graphql(if(document == @query, do: :draft_identity, else: :mark_ready))
     invoke(state, ["--method", "POST", "graphql", "--raw-field", "query=#{document}" | fields])
   end
 
