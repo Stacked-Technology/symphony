@@ -314,6 +314,22 @@ codex:
   credentials and provider authentication aliases from the Codex child, and leaves raw tool access
   limited by that token's GitHub permissions.
 
+### GitHub call logging
+
+Start Symphony with `SYMPHONY_LOG_GITHUB_REQUESTS=1` to write `github_call`
+records to `<logs-root>/log/github_calls.log.*`. Use `umask 077` before starting
+the process and ensure the `log` directory, if it already exists, is owner-only.
+Logging defaults to off and requires an owner-only log directory. The sink wraps
+across three 1 MiB files. Each record contains an epoch timestamp, client,
+method, fixed operation name, and an API bucket hint inferred from the route.
+Unclassified routes are recorded as `other`. Paths, query parameters,
+identifiers, credentials, and payloads are omitted.
+
+The records count attempts by the GitHub tracker, its agent tool, and the built-in
+operator CLI transports. A record represents one HTTP client call or CLI invocation.
+Retries or redirects inside either client, injected transports, external adapters,
+and worker commands are outside this count. The records do not measure GraphQL points.
+
 ### Jira Cloud adapter
 
 - Config: use `tracker.kind: jira` with provider `base_url`, `email`, `api_token`, and required

@@ -4,6 +4,7 @@ defmodule SymphonyElixir.LogFile do
   """
 
   require Logger
+  alias SymphonyElixir.GitHub.RequestLog
 
   @handler_id :symphony_disk_log
   @default_log_relative_path "log/symphony.log"
@@ -22,22 +23,22 @@ defmodule SymphonyElixir.LogFile do
 
   @spec configure() :: :ok
   def configure do
-    log_file = Application.get_env(:symphony_elixir, :log_file, default_log_file())
+    log_file = :symphony_elixir |> Application.get_env(:log_file, default_log_file()) |> Path.expand()
     max_bytes = Application.get_env(:symphony_elixir, :log_file_max_bytes, @default_max_bytes)
     max_files = Application.get_env(:symphony_elixir, :log_file_max_files, @default_max_files)
 
-    setup_disk_handler(log_file, max_bytes, max_files)
+    :ok = setup_disk_handler(log_file, max_bytes, max_files)
+    RequestLog.configure(Path.dirname(log_file))
   end
 
   defp setup_disk_handler(log_file, max_bytes, max_files) do
-    expanded_path = Path.expand(log_file)
-    :ok = File.mkdir_p(Path.dirname(expanded_path))
+    :ok = File.mkdir_p(Path.dirname(log_file))
     :ok = remove_existing_handler()
 
     case :logger.add_handler(
            @handler_id,
            :logger_disk_log_h,
-           disk_log_handler_config(expanded_path, max_bytes, max_files)
+           disk_log_handler_config(log_file, max_bytes, max_files)
          ) do
       :ok ->
         remove_default_console_handler()

@@ -5,6 +5,7 @@ defmodule SymphonyElixir.GitHub.Client do
 
   require Logger
   alias SymphonyElixir.Config
+  alias SymphonyElixir.GitHub.RequestLog
   alias SymphonyElixir.Tracker.Issue
 
   @default_api_url "https://api.github.com"
@@ -32,12 +33,12 @@ defmodule SymphonyElixir.GitHub.Client do
 
   @spec fetch_issues_by_states([String.t()]) :: {:ok, [Issue.t()]} | {:error, term()}
   def fetch_issues_by_states(state_names) when is_list(state_names) do
-    fetch_issues_by_states(state_names, Config.settings!().tracker, &perform_request/5)
+    fetch_issues_by_states(state_names, Config.settings!().tracker, &tracker_request/5)
   end
 
   @spec fetch_issues_by_ids([String.t()]) :: {:ok, [Issue.t()]} | {:error, term()}
   def fetch_issues_by_ids(issue_ids) when is_list(issue_ids) do
-    fetch_issues_by_ids(issue_ids, Config.settings!().tracker, &perform_request/5)
+    fetch_issues_by_ids(issue_ids, Config.settings!().tracker, &tracker_request/5)
   end
 
   @spec request(String.t(), String.t(), map(), term(), keyword()) ::
@@ -45,7 +46,7 @@ defmodule SymphonyElixir.GitHub.Client do
   def request(method, path, params, body, opts \\ [])
       when is_binary(method) and is_binary(path) and is_map(params) and is_list(opts) do
     tracker_settings = Keyword.get_lazy(opts, :tracker_settings, fn -> Config.settings!().tracker end)
-    request_fun = Keyword.get(opts, :request_fun, &perform_request/5)
+    request_fun = Keyword.get(opts, :request_fun, &tool_request/5)
 
     with {:ok, github_settings} <- settings(tracker_settings) do
       request_fun.(method, path, params, body, github_settings)
@@ -263,7 +264,15 @@ defmodule SymphonyElixir.GitHub.Client do
     end
   end
 
-  defp perform_request(method, path, params, body, settings) do
+  defp tracker_request(method, path, params, body, settings) do
+    perform_request(:tracker_http, method, path, params, body, settings)
+  end
+
+  defp tool_request(method, path, params, body, settings) do
+    perform_request(:tool_http, method, path, params, body, settings)
+  end
+
+  defp perform_request(client, method, path, params, body, settings) do
     with {:ok, request_method} <- request_method(method) do
       request_opts = [
         method: request_method,
@@ -274,6 +283,8 @@ defmodule SymphonyElixir.GitHub.Client do
       ]
 
       request_opts = if is_nil(body), do: request_opts, else: Keyword.put(request_opts, :json, body)
+
+      RequestLog.rest(client, method, path)
 
       case Req.request(request_opts) do
         {:ok, response} -> {:ok, %{status: response.status, body: response.body}}
