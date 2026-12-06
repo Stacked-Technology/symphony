@@ -46,6 +46,8 @@ defmodule SymphonyElixir.GitHub.OperatorBatchProgress do
       and admission requests, not merging.
     * `mark_ready.(candidate)` and `request_admission.(candidate)`: single
       bounded writes, no retries; their return values are not evidence.
+      `dispatch_ready.(candidate)` is an optional mark-ready action for adapters
+      that delegate post-write verification to this tick's fresh readback.
     * `admission.(candidate)`: `:not_requested` to consider a first request,
       or `{:ok, %{candidate: exact, outcome: :passed, evidence: id}}` for
       verified success. A verified terminal failure with no safe attribution
@@ -103,7 +105,7 @@ defmodule SymphonyElixir.GitHub.OperatorBatchProgress do
     with :allow <- adapters.policy.(:mark_ready, candidate, observation),
          {:ok, :draft, _} <- observe(adapters, candidate),
          :dispatch <- adapters.claim.(:mark_ready, candidate) do
-      _result = adapters.mark_ready.(candidate)
+      dispatch_ready(adapters, candidate)
 
       case observe(adapters, candidate) do
         {:ok, :ready, _} -> {:ok, :ready}
@@ -138,6 +140,9 @@ defmodule SymphonyElixir.GitHub.OperatorBatchProgress do
   end
 
   defp advance({:hold, _} = hold, _settings, _candidate, _journal, _adapters), do: hold
+
+  defp dispatch_ready(%{dispatch_ready: dispatch}, candidate) when is_function(dispatch, 1), do: dispatch.(candidate)
+  defp dispatch_ready(adapters, candidate), do: adapters.mark_ready.(candidate)
 
   defp request_admission(adapters, candidate, observation) do
     with :allow <- adapters.policy.(:request_admission, candidate, observation),

@@ -1,6 +1,7 @@
 defmodule SymphonyElixir.OperatorProgressAdaptersTest do
   use ExUnit.Case, async: true
 
+  alias SymphonyElixir.GitHub.OperatorBatchProgress
   alias SymphonyElixir.OperatorProgressAdapters
 
   @repo "example/project"
@@ -158,6 +159,68 @@ defmodule SymphonyElixir.OperatorProgressAdaptersTest do
 
     {:ok, a} = OperatorProgressAdapters.build(dead, @plan)
     assert {:error, :unknown} == a.mark_ready.(@candidate)
+  end
+
+  test "a delivery tick uses one fresh PR readback for an ambiguous successful readiness write" do
+    for {confirmed_callback?, expected_pr_reads} <- [{true, 6}, {false, 5}] do
+      {settings, callbacks, state} = readiness_tick(:ready)
+      callbacks = if confirmed_callback?, do: Map.delete(callbacks, :dispatch_ready), else: callbacks
+
+      assert {:ok, :ready} = OperatorBatchProgress.tick(settings, @candidate, nil, callbacks)
+      assert %{pr_reads: ^expected_pr_reads, mutations: 1, claimed: true} = Agent.get(state, & &1)
+    end
+  end
+
+  test "ambiguous delivery readiness holds and recovers without another mutation" do
+    {settings, callbacks, state} = readiness_tick(:unavailable)
+    assert {:hold, :readiness_unconfirmed} = OperatorBatchProgress.tick(settings, @candidate, nil, callbacks)
+    assert %{pr_reads: 5, mutations: 1, claimed: true} = Agent.get(state, & &1)
+
+    Agent.update(state, &%{&1 | phase: :draft})
+    assert {:hold, :readiness_not_authorized_or_claimed} = OperatorBatchProgress.tick(settings, @candidate, nil, callbacks)
+    assert %{pr_reads: 7, mutations: 1} = Agent.get(state, & &1)
+  end
+
+  defp readiness_tick(after_mutation) do
+    {:ok, state} = Agent.start_link(fn -> %{pr_reads: 0, mutations: 0, phase: :draft, claimed: false} end)
+
+    runner = fn _, args, _ -> readiness_request(Enum.drop(args, 9), state, after_mutation) end
+
+    command = fn @plan, operation, %{"action" => action, "candidate" => candidate} ->
+      case operation do
+        "progress_policy" ->
+          reply(candidate, "allow", %{"action" => action})
+
+        "progress_claim" ->
+          status = Agent.get_and_update(state, &{if(&1.claimed, do: "claimed", else: "dispatch"), %{&1 | claimed: true}})
+          reply(candidate, status, %{"action" => action})
+      end
+    end
+
+    settings = Map.merge(@settings, %{runner: runner, required_check: "fixture/required"})
+    {:ok, callbacks} = OperatorProgressAdapters.build(settings, @plan, command)
+    {settings, callbacks, state}
+  end
+
+  defp readiness_request(["--method", "GET", "/user"], _, _), do: json(%{"id" => 42})
+
+  defp readiness_request(["--method", "POST", "graphql", "--raw-field", "query=query SymphonyDraftIdentity" <> _ | _], _, _),
+    do: json(graph_document())
+
+  defp readiness_request(["--method", "POST", "graphql", "--raw-field", "query=mutation SymphonyMarkExactDraftReady" <> _ | _], state, phase) do
+    Agent.update(state, &%{&1 | phase: phase, mutations: &1.mutations + 1})
+    {:error, :timeout}
+  end
+
+  defp readiness_request(["--method", "GET" | fields], state, _) do
+    case List.last(fields) do
+      @rest_pr ->
+        phase = Agent.get_and_update(state, &{&1.phase, %{&1 | pr_reads: &1.pr_reads + 1}})
+        if phase == :unavailable, do: {:error, :unknown}, else: rest(@rest_pr, phase == :draft)
+
+      path ->
+        rest(path, true)
+    end
   end
 
   defp build(command) do

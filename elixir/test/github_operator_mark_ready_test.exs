@@ -65,6 +65,7 @@ defmodule SymphonyElixir.GitHub.OperatorMarkReadyTest do
   test "invalid forms do not invoke any callback" do
     invalid = {:error, :invalid_mark_ready_request}
     assert invalid == run(nil)
+    assert invalid == OperatorMarkReady.dispatch(@settings, @candidate, %{read: fn _ -> flunk() end})
     assert invalid == OperatorMarkReady.run(@settings, %{@candidate | number: 0}, adapters([]))
     assert invalid == OperatorMarkReady.run(%{@settings | candidate_namespace: @target}, @candidate, adapters([]))
     refute_received {:query, _}

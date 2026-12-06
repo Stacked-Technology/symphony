@@ -21,6 +21,8 @@ defmodule SymphonyElixir.ChangesetStore do
 
   alias SymphonyElixir.GitHub.BranchName
 
+  @commit_read_limit 65_536
+  @commit_read_timeout_ms 500
   @enforce_keys [:git_dir, :repository]
   defstruct [:git_dir, :repository]
 
@@ -79,6 +81,23 @@ defmodule SymphonyElixir.ChangesetStore do
   end
 
   def verify_target(_, _, _), do: {:error, :target_unverified}
+
+  @doc "Read the tree from a bounded local SHA-1 commit whose raw bytes hash to the exact requested head."
+  @spec verified_commit_tree(t(), String.t(), String.t()) :: {:ok, String.t()} | :unknown
+  def verified_commit_tree(%__MODULE__{repository: repository} = store, repository, head) do
+    with <<_::binary-size(40)>> <- head,
+         true <- oid?(head),
+         git when is_binary(git) <- System.find_executable("git"),
+         {:ok, <<"tree ", tree::binary-size(40), "\n", _::binary>> = raw} <- read_commit(git, store.git_dir, head),
+         true <- oid?(tree),
+         ^head <- Base.encode16(:crypto.hash(:sha, ["commit ", Integer.to_string(byte_size(raw)), <<0>>, raw]), case: :lower) do
+      {:ok, tree}
+    else
+      _ -> :unknown
+    end
+  end
+
+  def verified_commit_tree(_, _, _), do: :unknown
 
   @doc """
   Resolve admitted worker attempt identities against retained submissions in this exact scope.
@@ -423,6 +442,54 @@ defmodule SymphonyElixir.ChangesetStore do
       {:ok, ""} -> :ok
       {:error, {:git_failed, 1}} -> {:error, :not_an_ancestor}
       error -> error
+    end
+  end
+
+  defp read_commit(git, git_dir, head) do
+    args = [
+      "-i",
+      "LC_ALL=C",
+      "PATH=/usr/bin:/bin",
+      "GIT_CONFIG_GLOBAL=/dev/null",
+      "GIT_CONFIG_NOSYSTEM=1",
+      "GIT_NO_LAZY_FETCH=1",
+      "GIT_ALLOW_PROTOCOL=",
+      git,
+      "--git-dir",
+      git_dir,
+      "--no-replace-objects",
+      "cat-file",
+      "commit",
+      head
+    ]
+
+    deadline = System.monotonic_time(:millisecond) + @commit_read_timeout_ms
+    port = Port.open({:spawn_executable, "/usr/bin/env"}, [:binary, :exit_status, :stderr_to_stdout, cd: "/", args: args])
+
+    try do
+      collect_commit(port, deadline, 0, [])
+    after
+      if Port.info(port), do: Port.close(port)
+    end
+  rescue
+    _ -> :unknown
+  end
+
+  defp collect_commit(port, deadline, size, chunks) do
+    remaining = max(0, deadline - System.monotonic_time(:millisecond))
+
+    receive do
+      {^port, {:data, data}} when remaining > 0 and size + byte_size(data) <= @commit_read_limit ->
+        collect_commit(port, deadline, size + byte_size(data), [data | chunks])
+
+      {^port, {:exit_status, 0}} ->
+        output = chunks |> Enum.reverse() |> IO.iodata_to_binary()
+        if System.monotonic_time(:millisecond) < deadline, do: {:ok, output}, else: :unknown
+
+      {^port, _} ->
+        :unknown
+    after
+      remaining -> :unknown
     end
   end
 

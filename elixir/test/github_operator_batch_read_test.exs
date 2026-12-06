@@ -1,6 +1,7 @@
 defmodule SymphonyElixir.GitHub.OperatorBatchReadTest do
   use ExUnit.Case, async: true
 
+  alias SymphonyElixir.ChangesetStore
   alias SymphonyElixir.GitHub.OperatorBatchRead
 
   @repo "example/project"
@@ -109,6 +110,66 @@ defmodule SymphonyElixir.GitHub.OperatorBatchReadTest do
     assert :unknown = OperatorBatchRead.read(Map.put(@config, :runner, fn _, _, _ -> {:error, :timeout} end), @candidate)
   end
 
+  @tag :tmp_dir
+  test "a warm inventory removes only the immutable head request", %{tmp_dir: dir} do
+    {store, candidate, docs, head_path} = local_candidate(dir)
+    settings = Map.put(@config, :changeset_inventory, store)
+    assert {expected, [@pr, ^head_path, @base_path]} = observation(@config, candidate, docs)
+    assert {^expected, [@pr, @base_path]} = observation(settings, candidate, docs)
+
+    moved_base = put_in(docs[@base_path]["commit"]["sha"], @other)
+    assert {{:ok, %{current_base: @other}}, [@pr, @base_path]} = observation(settings, candidate, moved_base)
+    retargeted = put_in(docs[@pr]["head"]["sha"], @other)
+    assert {:unknown, [@pr]} = observation(settings, candidate, retargeted)
+    assert {:unknown, [@pr]} = observation(settings, %{candidate | tree: @other}, docs)
+
+    merge_pr = Map.merge(docs[@pr], %{"state" => "closed", "merged" => true, "draft" => false, "merge_commit_sha" => @merge})
+    parents = [%{"sha" => @base}, %{"sha" => candidate.head}]
+    merge_commit = %{"sha" => @merge, "tree" => %{"sha" => candidate.tree}, "parents" => parents}
+    merged = Map.merge(docs, %{@pr => merge_pr, @merge_path => merge_commit})
+
+    result = observation(settings, candidate, merged)
+    assert {{:ok, %{state: :merged}}, [@pr, ^head_path, @base_path, @merge_path]} = result
+  end
+
+  @tag :tmp_dir
+  test "a missing or differently scoped local object falls back without retrying rate-limited reads", %{tmp_dir: dir} do
+    {store, candidate, docs, head_path} = local_candidate(dir)
+    settings = Map.put(@config, :changeset_inventory, store)
+    assert {:ok, wrong_scope} = ChangesetStore.open(dir, "example/other")
+
+    rate_limited = Map.put(docs, @base_path, :limited)
+    assert {:unknown, [@pr, @base_path]} = observation(settings, candidate, rate_limited)
+    assert {expected, [@pr, ^head_path, @base_path]} = observation(@config, candidate, docs)
+    other = %{settings | changeset_inventory: wrong_scope}
+    assert {^expected, [@pr, ^head_path, @base_path]} = observation(other, candidate, docs)
+
+    File.rename!(Path.join(dir, "objects"), Path.join(dir, "cold-objects"))
+    assert {^expected, [@pr, ^head_path, @base_path]} = observation(settings, candidate, docs)
+    assert {:unknown, [@pr, ^head_path]} = observation(settings, candidate, Map.put(docs, head_path, :limited))
+  end
+
+  @tag :tmp_dir
+  test "concurrent candidates keep their local objects and fresh PR evidence separate", %{tmp_dir: dir} do
+    inputs =
+      for name <- ["first", "second"] do
+        repo = Path.join(dir, name)
+        File.mkdir!(repo)
+        {store, candidate, docs, _} = local_candidate(repo)
+        {Map.put(@config, :changeset_inventory, store), candidate, docs}
+      end
+
+    result =
+      inputs
+      |> Task.async_stream(fn {settings, candidate, docs} -> observation(settings, candidate, docs) end)
+      |> Enum.to_list()
+
+    assert [first_result, second_result] = result
+    assert {:ok, {{:ok, %{state: :draft, candidate: first}}, [@pr, @base_path]}} = first_result
+    assert {:ok, {{:ok, %{state: :draft, candidate: second}}, [@pr, @base_path]}} = second_result
+    assert first.head != second.head
+  end
+
   @tag capture_log: true
   test "failed CLI startup and a dead CLI are read failures" do
     assert :unknown = OperatorBatchRead.read(%{@config | gh_path: "relative"}, @candidate)
@@ -119,4 +180,46 @@ defmodule SymphonyElixir.GitHub.OperatorBatchReadTest do
   defp read(docs), do: OperatorBatchRead.read(@config, @candidate, request(docs))
 
   defp request(docs), do: fn :get, path, nil -> Map.fetch(docs, path) end
+
+  defp local_candidate(dir) do
+    git(dir, ["init", "--bare", "--object-format=sha1"])
+    tree = git(dir, ["write-tree"])
+    head = git(dir, ["commit-tree", tree, "-m", Path.basename(dir)])
+    assert {:ok, store} = ChangesetStore.open(dir, @repo)
+    candidate = %{@candidate | head: head, tree: tree}
+    head_path = "#{@api}/git/commits/#{head}"
+
+    docs =
+      @docs
+      |> put_in([@pr, "head", "sha"], head)
+      |> put_in([@pr, "head", "ref"], "#{@namespace}/#{head}")
+      |> Map.put(head_path, %{"sha" => head, "tree" => %{"sha" => tree}})
+
+    {store, candidate, docs, head_path}
+  end
+
+  defp git(dir, args) do
+    identity = ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false"]
+    assert {output, 0} = System.cmd("git", identity ++ args, cd: dir, stderr_to_stdout: true)
+    String.trim(output)
+  end
+
+  defp observation(settings, candidate, docs) do
+    receiver = self()
+
+    read = fn :get, path, nil ->
+      send(receiver, {:requested, path})
+      if docs[path] == :limited, do: {:error, :rate_limited}, else: Map.fetch(docs, path)
+    end
+
+    {OperatorBatchRead.read(settings, candidate, read), received_requests([])}
+  end
+
+  defp received_requests(acc) do
+    receive do
+      {:requested, path} -> received_requests([path | acc])
+    after
+      0 -> Enum.reverse(acc)
+    end
+  end
 end

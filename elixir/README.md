@@ -334,6 +334,13 @@ operator CLI transports. A record represents one HTTP client call or CLI invocat
 Retries or redirects inside either client, injected transports, external adapters,
 and worker commands are outside this count. The records do not measure GraphQL points.
 
+The supervised operator can reuse a hash-verified candidate head from its configured
+trusted `:changeset_inventory` when observing an open pull request. A missing or
+unverifiable object falls back to GitHub, and the pull request and target ref are
+still read from GitHub on each observation. Merged observations and merge checks
+use GitHub evidence. Marking a draft ready through the delivery tick uses one
+fresh authoritative readback after the mutation attempt.
+
 ### Jira Cloud adapter
 
 - Config: use `tracker.kind: jira` with provider `base_url`, `email`, `api_token`, and required
