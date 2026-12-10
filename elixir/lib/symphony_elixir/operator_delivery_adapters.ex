@@ -25,11 +25,13 @@ defmodule SymphonyElixir.OperatorDeliveryAdapters do
     ValidationReuse
   }
 
+  import SymphonyElixir.TrustedAdapterCommand, only: [is_launcher_refusal: 1]
+
   alias SymphonyElixir.GitHub.{BranchName, OperatorBatchRead, OperatorPublication}
 
   @operations ~w(delivery_load delivery_validate delivery_failure delivery_claim delivery_reconcile delivery_finish)
   @projection_operation "delivery_load_speculative"
-  @type command :: (map(), String.t(), map() -> TrustedAdapterCommand.result())
+  @type command :: (map(), String.t(), map() -> TrustedAdapterCommand.diagnostic_result())
   @type result :: {:ok, DeliveryCycle.adapters()} | {:error, :invalid_delivery_adapter_settings}
 
   @doc """
@@ -77,7 +79,7 @@ defmodule SymphonyElixir.OperatorDeliveryAdapters do
   separate evidence purpose and its keys are reserved for observation.
   """
   @spec build(term(), term()) :: result()
-  def build(settings, plan), do: build(settings, plan, &TrustedAdapterCommand.run/3)
+  def build(settings, plan), do: build(settings, plan, &TrustedAdapterCommand.run_diagnostic/3)
 
   @spec build(term(), term(), command()) :: result()
   def build(settings, %{operations: ops} = plan, command) when is_list(ops) and is_function(command, 3) do
@@ -141,6 +143,9 @@ defmodule SymphonyElixir.OperatorDeliveryAdapters do
 
       {:ok, %{"status" => "pending", "intent" => intent} = result} when map_size(result) == 3 ->
         with {:ok, decoded} <- decode_intent(intent), do: {:pending, decoded}
+
+      {:error, {:launcher_unverified, _reason}} = refusal ->
+        refusal
 
       _ ->
         {:error, :unverified}
@@ -680,8 +685,15 @@ defmodule SymphonyElixir.OperatorDeliveryAdapters do
       exact = %{"repository" => repo, "target" => target}
 
       case command.(plan, operation, Map.put(params, "scope", exact)) do
-        {:ok, %{"scope" => ^exact}} = response -> response
-        _ -> {:error, :unverified}
+        {:ok, %{"scope" => ^exact}} = response ->
+          response
+
+        {:error, {:launcher_unverified, reason}} = refusal
+        when is_launcher_refusal(reason) ->
+          refusal
+
+        _ ->
+          {:error, :unverified}
       end
     else
       {:error, :unverified}

@@ -33,8 +33,36 @@ defmodule SymphonyElixir.TrustedAdapterCommand do
   @child_env ["-i", "HOME=/dev/null", "PATH=/usr/bin:/bin", "LC_ALL=C"]
   @avoided_launchers ["sh", "bash", "zsh", "dash", "fish", "ksh", "env", "git", "gh", "sudo"]
 
+  @type refusal ::
+          :launcher_missing
+          | :launcher_not_regular
+          | :launcher_wrong_owner
+          | :launcher_unsafe_mode
+          | :launcher_guard_rejected
+          | :launcher_check_failed
+  @type diagnostic_result :: result() | {:error, {:launcher_unverified, refusal()}}
+
+  defguard is_launcher_refusal(reason)
+           when reason in [
+                  :launcher_missing,
+                  :launcher_not_regular,
+                  :launcher_wrong_owner,
+                  :launcher_unsafe_mode,
+                  :launcher_guard_rejected,
+                  :launcher_check_failed
+                ]
+
   @spec run(plan(), String.t(), map()) :: result()
-  def run(plan, operation, payload) when is_map(payload) do
+  def run(plan, operation, payload) do
+    case run_diagnostic(plan, operation, payload) do
+      {:error, {:launcher_unverified, _reason}} -> {:error, :launcher_unverified}
+      result -> result
+    end
+  end
+
+  @doc "Return a safe launcher refusal reason without exposing paths or subprocess output."
+  @spec run_diagnostic(plan(), String.t(), map()) :: diagnostic_result()
+  def run_diagnostic(plan, operation, payload) when is_map(payload) do
     with true <- valid_plan?(plan),
          true <- operation in plan.operations,
          {:ok, json} <- Jason.encode(payload),
@@ -45,7 +73,7 @@ defmodule SymphonyElixir.TrustedAdapterCommand do
     end
   end
 
-  def run(_, _, _), do: {:error, :invalid_adapter_request}
+  def run_diagnostic(_, _, _), do: {:error, :invalid_adapter_request}
 
   defp valid_plan?(%{
          launcher: launcher,
@@ -85,9 +113,10 @@ defmodule SymphonyElixir.TrustedAdapterCommand do
     {pid, monitor} =
       spawn_monitor(fn ->
         result =
-          if verified_launcher?(plan),
-            do: invoke(plan, operation, input),
-            else: {:error, :launcher_unverified}
+          case verify_launcher(plan) do
+            :ok -> invoke(plan, operation, input)
+            {:error, reason} -> {:error, {:launcher_unverified, reason}}
+          end
 
         exit({tag, result})
       end)
@@ -103,12 +132,25 @@ defmodule SymphonyElixir.TrustedAdapterCommand do
     end
   end
 
-  defp verified_launcher?(%{launcher: launcher, owner_uid: uid, guard: guard}) do
-    with {:ok, %File.Stat{type: :regular, uid: ^uid, mode: mode}} <- File.lstat(launcher),
-         true <- band(mode, 0o022) == 0 and band(mode, 0o111) != 0 do
-      guard.(launcher) == :ok
-    else
-      _ -> false
+  defp verify_launcher(%{launcher: launcher, owner_uid: owner, guard: guard}) do
+    case File.lstat(launcher) do
+      {:ok, %File.Stat{type: type}} when type != :regular ->
+        {:error, :launcher_not_regular}
+
+      {:ok, %File.Stat{uid: uid}} when uid != owner ->
+        {:error, :launcher_wrong_owner}
+
+      {:ok, %File.Stat{mode: mode}} when band(mode, 0o022) != 0 or band(mode, 0o111) == 0 ->
+        {:error, :launcher_unsafe_mode}
+
+      {:ok, %File.Stat{}} ->
+        if guard.(launcher) == :ok, do: :ok, else: {:error, :launcher_guard_rejected}
+
+      {:error, :enoent} ->
+        {:error, :launcher_missing}
+
+      {:error, _} ->
+        {:error, :launcher_check_failed}
     end
   end
 

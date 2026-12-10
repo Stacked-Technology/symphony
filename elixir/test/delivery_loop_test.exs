@@ -68,6 +68,61 @@ defmodule SymphonyElixir.DeliveryLoopTest do
     refute_receive {:timer, _, {:delivery_tick, _}, 0, _}, 10
   end
 
+  test "reports the guard refusal once and continues checking the durable state" do
+    parent = self()
+    result = {:held, {:launcher_unverified, :launcher_guard_rejected}}
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        pid =
+          start_supervised!(
+            {DeliveryLoop,
+             opts(:launcher,
+               load: fn _, _ ->
+                 send(parent, :load_checked)
+                 {:error, {:launcher_unverified, :launcher_guard_rejected}}
+               end
+             )}
+          )
+
+        assert_receive {:timer, ^pid, {:delivery_tick, _} = first, 0, _}
+        send(pid, first)
+        assert_receive :load_checked
+        assert_receive {:timer, ^pid, {:delivery_tick, _} = second, 30, _}
+        assert %{paused: false, last_result: ^result} = DeliveryLoop.status(pid)
+        send(pid, second)
+        assert_receive :load_checked
+        assert_receive {:timer, ^pid, {:delivery_tick, _}, 30, _}
+      end)
+
+    assert length(Regex.scan(~r/Delivery held by launcher verification/, log)) == 1
+    assert log =~ "security guard refused the delivery helper"
+  end
+
+  for {reason, expected} <- [
+        launcher_missing: "configured delivery helper is missing",
+        launcher_not_regular: "configured delivery helper is not a regular file",
+        launcher_wrong_owner: "configured delivery helper has the wrong owner",
+        launcher_unsafe_mode: "configured delivery helper is not executable or is writable by others",
+        launcher_check_failed: "could not verify the configured delivery helper"
+      ] do
+    test "reports #{reason} without raw launcher details" do
+      reason = unquote(reason)
+      result = {:held, {:launcher_unverified, reason}}
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          pid = start_supervised!({DeliveryLoop, opts(reason, load: fn _, _ -> {:error, elem(result, 1)} end)})
+          assert_receive {:timer, ^pid, {:delivery_tick, _} = tick, 0, _}
+          send(pid, tick)
+          assert_receive {:timer, ^pid, {:delivery_tick, _}, 30, _}
+          assert %{last_result: ^result} = DeliveryLoop.status(pid)
+        end)
+
+      assert log =~ unquote(expected)
+    end
+  end
+
   test "cancels a pending tick and uses a new token after resuming" do
     pid = start_supervised!({DeliveryLoop, opts(:resume)})
     assert_receive {:timer, ^pid, {:delivery_tick, _} = start, 0, timer}

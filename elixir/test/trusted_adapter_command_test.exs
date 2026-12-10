@@ -3,6 +3,8 @@ defmodule SymphonyElixir.TrustedAdapterCommandTest do
 
   alias SymphonyElixir.TrustedAdapterCommand, as: Adapter
 
+  require Adapter
+
   setup do
     dir = Path.join(System.tmp_dir!(), "trusted-command-unit-#{System.unique_integer([:positive])}")
     File.mkdir_p!(dir)
@@ -55,6 +57,30 @@ defmodule SymphonyElixir.TrustedAdapterCommandTest do
     File.rm!(plan.launcher)
     File.ln_s!("/usr/bin/printf", plan.launcher)
     assert Adapter.run(plan, "snapshot", %{}) == {:error, :launcher_unverified}
+  end
+
+  test "only known launcher refusal reasons are diagnostic" do
+    assert Adapter.is_launcher_refusal(:launcher_missing)
+    refute Adapter.is_launcher_refusal("arbitrary subprocess output")
+  end
+
+  test "reports a filesystem error without returning the path", %{plan: plan} do
+    fixture(plan, "true")
+    bad_parent = %{plan | launcher: Path.join(plan.launcher, "child")}
+
+    assert Adapter.run_diagnostic(bad_parent, "snapshot", %{}) ==
+             {:error, {:launcher_unverified, :launcher_check_failed}}
+  end
+
+  test "explains an operator guard refusing a mode without starting the launcher", %{plan: plan} do
+    fixture(plan, ~s(printf '{}\n'))
+    strict_guard = fn path -> if Bitwise.band(File.stat!(path).mode, 0o777) == 0o700, do: :ok, else: :error end
+    strict = %{plan | guard: strict_guard}
+    File.chmod!(plan.launcher, 0o755)
+    assert Adapter.run_diagnostic(strict, "snapshot", %{}) == {:error, {:launcher_unverified, :launcher_guard_rejected}}
+    assert Adapter.run(strict, "snapshot", %{}) == {:error, :launcher_unverified}
+    File.chmod!(plan.launcher, 0o700)
+    assert Adapter.run_diagnostic(strict, "snapshot", %{}) == {:ok, %{}}
   end
 
   test "holds unknown on nonzero, malformed, unexpected shape or oversized output", %{plan: plan} do
