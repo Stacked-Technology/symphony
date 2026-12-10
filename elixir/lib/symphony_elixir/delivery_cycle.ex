@@ -86,7 +86,7 @@ defmodule SymphonyElixir.DeliveryCycle do
           | :rejected
           | {:published, String.t()}
           | {:waiting, :no_slots | :predecessor | {:until_ms, integer()}}
-          | {:held, atom()}
+          | {:held, atom() | {:launcher_unverified, SymphonyElixir.TrustedAdapterCommand.refusal()}}
 
   import SymphonyElixir.TrustedAdapterCommand, only: [is_launcher_refusal: 1]
 
