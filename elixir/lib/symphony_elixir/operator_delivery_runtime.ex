@@ -60,7 +60,10 @@ defmodule SymphonyElixir.OperatorDeliveryRuntime do
   release capabilities, logs or automatic attribution. Deduplicate durably
   by request ID before acknowledging with the identical payload plus status
   `accepted`. The runtime can safely resume an unacknowledged handoff after a
-  timeout or restart, and does not replay an acknowledged request. Rebuilding
+  timeout or restart, and does not replay an acknowledged request. At most
+  three handoff attempts are reserved durably, with 15-second and 60-second
+  cooldowns. Exhaustion holds for operator inspection; a deployment without
+  the adapter records locally, without attempting handoff. Rebuilding
   or releasing any independent work still requires ordinary exact validation
   and authorization, including existing stale recovery when the target moves.
 
@@ -260,26 +263,40 @@ defmodule SymphonyElixir.OperatorDeliveryRuntime do
 
     case ReleaseMergeJournal.record_recovery(journal, claim, evidence) do
       {:ok, id, :pending} ->
-        maybe_handoff(config, journal, claim, json, id, evidence)
-        {:error, :batch_recovery_requested}
+        {:error, maybe_handoff(config, journal, claim, json, id, evidence)}
 
-      {:ok, _id, :handed_off} ->
-        {:error, :batch_recovery_requested}
-
-      _ ->
-        {:error, :recovery_unverified}
+      result ->
+        {:error, recovery_status(result)}
     end
   end
 
-  defp maybe_handoff(config, journal, claim, json, id, %{run_id: run, attempt: attempt} = evidence) do
+  defp maybe_handoff(config, journal, claim, json, id, evidence) do
     if "progress_recovery" in config.command.operations do
-      params = %{"candidate" => json, "kind" => "unattributed", "run_id" => run, "attempt" => attempt, "request_id" => id}
-      accepted = Map.put(params, "status", "accepted")
+      now = System.system_time(:millisecond)
 
-      case request(config, "progress_recovery", params) do
-        {:ok, ^accepted} -> ReleaseMergeJournal.acknowledge_recovery(journal, claim, evidence)
-        _ -> :hold
+      case ReleaseMergeJournal.reserve_recovery(journal, claim, evidence, now) do
+        {:ok, ^id, :dispatch} -> handoff(config, journal, claim, json, id, evidence)
+        result -> recovery_status(result)
       end
+    else
+      :batch_recovery_recorded
+    end
+  end
+
+  defp recovery_status({:ok, _id, :backoff}), do: :batch_recovery_waiting
+  defp recovery_status({:ok, _id, :exhausted}), do: :batch_recovery_exhausted
+  defp recovery_status({:ok, _id, :handed_off}), do: :batch_recovery_handed_off
+  defp recovery_status(_), do: :recovery_unverified
+
+  defp handoff(config, journal, claim, json, id, %{run_id: run, attempt: attempt} = evidence) do
+    params = %{"candidate" => json, "kind" => "unattributed", "run_id" => run, "attempt" => attempt, "request_id" => id}
+    accepted = Map.put(params, "status", "accepted")
+
+    with {:ok, ^accepted} <- request(config, "progress_recovery", params),
+         {:ok, ^id, :handed_off} <- ReleaseMergeJournal.acknowledge_recovery(journal, claim, evidence) do
+      :batch_recovery_handed_off
+    else
+      _ -> :batch_recovery_waiting
     end
   end
 

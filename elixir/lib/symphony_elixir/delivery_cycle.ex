@@ -90,6 +90,14 @@ defmodule SymphonyElixir.DeliveryCycle do
 
   import SymphonyElixir.TrustedAdapterCommand, only: [is_launcher_refusal: 1]
 
+  @recovery_holds [
+    :batch_recovery_recorded,
+    :batch_recovery_waiting,
+    :batch_recovery_handed_off,
+    :batch_recovery_exhausted,
+    :recovery_unverified
+  ]
+
   @max_inventory 128
   @max_reference_bytes 512
 
@@ -143,7 +151,7 @@ defmodule SymphonyElixir.DeliveryCycle do
       {:speculative, predecessor, project} when is_function(project, 0) ->
         load_projection(scope, predecessor, project, limit, adapters, admit_speculation)
 
-      {:error, reason} when reason in [:batch_recovery_requested, :recovery_unverified] ->
+      {:error, reason} when reason in @recovery_holds ->
         {:held, reason}
 
       {:error, {:launcher_unverified, reason}}

@@ -68,6 +68,8 @@ defmodule SymphonyElixir.ReleaseMergeJournalTest do
     assert {:error, :recovery_not_found} = Journal.acknowledge_recovery(server, @candidate, evidence)
     assert {:ok, id, :pending} = Journal.record_recovery(server, @candidate, evidence)
     assert {:ok, ^id, :pending} = Journal.record_recovery(server, @candidate, evidence)
+    assert {:error, :recovery_not_dispatched} = Journal.acknowledge_recovery(server, @candidate, evidence)
+    assert {:ok, ^id, :dispatch} = Journal.reserve_recovery(server, @candidate, evidence, 0)
     assert {:ok, ^id, :handed_off} = Journal.acknowledge_recovery(server, @candidate, evidence)
     assert {:ok, ^id, :handed_off} = Journal.acknowledge_recovery(server, @candidate, evidence)
     assert {:ok, other, :pending} = Journal.record_recovery(server, @candidate, %{evidence | attempt: 3})
@@ -76,6 +78,29 @@ defmodule SymphonyElixir.ReleaseMergeJournalTest do
     assert {:ok, :dispatch} = Journal.claim(server, @candidate)
     assert {:error, :merge_claim_not_clear} = Journal.record_recovery(server, @candidate, %{evidence | attempt: 4})
     assert {:ok, ^id, :handed_off} = Journal.lookup_recovery(server, @candidate, evidence)
+  end
+
+  @tag :tmp_dir
+  test "handoff cooldown and three-attempt total survive journal restart", %{tmp_dir: dir} do
+    path = Path.join(dir, "merge.dets")
+    assert {:ok, first} = Journal.start_link(path)
+    evidence = %{run_id: 1234, attempt: 2}
+    assert {:ok, id, :pending} = Journal.record_recovery(first, @candidate, evidence)
+    assert {:ok, ^id, :dispatch} = Journal.reserve_recovery(first, @candidate, evidence, 5000)
+    assert {:ok, ^id, :backoff} = Journal.reserve_recovery(first, @candidate, evidence, 19_999)
+    :ok = GenServer.stop(first)
+
+    assert {:ok, replay} = Journal.start_link(path)
+    assert {:ok, ^id, :backoff} = Journal.reserve_recovery(replay, @candidate, evidence, 19_999)
+    assert {:ok, ^id, :dispatch} = Journal.reserve_recovery(replay, @candidate, evidence, 20_000)
+    assert {:ok, ^id, :backoff} = Journal.reserve_recovery(replay, @candidate, evidence, 79_999)
+    assert {:ok, ^id, :dispatch} = Journal.reserve_recovery(replay, @candidate, evidence, 80_000)
+    :ok = GenServer.stop(replay)
+
+    server = start_supervised!({Journal, path})
+    assert {:ok, ^id, :exhausted} = Journal.reserve_recovery(server, @candidate, evidence, 900_000)
+    assert {:ok, ^id, :handed_off} = Journal.acknowledge_recovery(server, @candidate, evidence)
+    assert {:ok, ^id, :handed_off} = Journal.reserve_recovery(server, @candidate, evidence, 900_001)
   end
 
   @tag :tmp_dir

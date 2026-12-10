@@ -636,12 +636,31 @@ defmodule SymphonyElixir.OperatorDeliveryRuntimeTest do
     assert map_size(params) == 5
     assert :ok = DeliveryLoop.pause(runtime_loop())
     wait_for_tick(runtime_loop(), 100)
-    assert %{last_result: {:held, :batch_recovery_requested}} = DeliveryLoop.status(runtime_loop())
+    assert %{last_result: {:held, :batch_recovery_waiting}} = DeliveryLoop.status(runtime_loop())
     assert {:ok, ^id, :pending} = ReleaseMergeJournal.lookup_recovery(ReleaseMergeJournal, claim, evidence)
     assert :ok == stop_supervised(OperatorDeliveryRuntime)
 
     Agent.update(phase, fn _ -> :accept end)
+    flush_observed()
     start_supervised!({OperatorDeliveryRuntime, config})
+    assert_receive {:observed, :accept}, 1000
+    assert :ok = DeliveryLoop.pause(runtime_loop())
+    wait_for_tick(runtime_loop(), 100)
+    assert %{last_result: {:held, :batch_recovery_waiting}} = DeliveryLoop.status(runtime_loop())
+    refute_received {:handoff, _}
+
+    # Fast-forward only the persisted clock fence in this fixture. Journal
+    # tests exercise the real cooldown boundaries without using sleeps.
+    key = {:recovery, claim, evidence.run_id, evidence.attempt}
+
+    :sys.replace_state(ReleaseMergeJournal, fn table ->
+      assert [{^key, {1, :pending, 1, retry_at}}] = :dets.lookup(table, key)
+      assert retry_at > System.system_time(:millisecond)
+      assert :ok = :dets.insert(table, {key, {1, :pending, 1, 0}})
+      table
+    end)
+
+    assert :ok = DeliveryLoop.resume(runtime_loop())
     assert_receive {:handoff, ^params}, 1000
     assert :ok = DeliveryLoop.pause(runtime_loop())
     wait_for_tick(runtime_loop(), 100)
@@ -653,7 +672,7 @@ defmodule SymphonyElixir.OperatorDeliveryRuntimeTest do
     assert_receive {:observed, :accept}, 1000
     assert :ok = DeliveryLoop.pause(runtime_loop())
     wait_for_tick(runtime_loop(), 100)
-    assert %{last_result: {:held, :batch_recovery_requested}} = DeliveryLoop.status(runtime_loop())
+    assert %{last_result: {:held, :batch_recovery_handed_off}} = DeliveryLoop.status(runtime_loop())
     assert {:ok, :unclaimed} = ReleaseMergeJournal.lookup(ReleaseMergeJournal, claim)
     assert Agent.get(queue, &MapSet.to_list/1) == [id]
     refute_received {:handoff, _}
@@ -688,7 +707,7 @@ defmodule SymphonyElixir.OperatorDeliveryRuntimeTest do
     assert_receive {:observed_failure, 1}, 1000
     assert :ok = DeliveryLoop.pause(runtime_loop())
     wait_for_tick(runtime_loop(), 100)
-    assert %{last_result: {:held, :batch_recovery_requested}} = DeliveryLoop.status(runtime_loop())
+    assert %{last_result: {:held, :batch_recovery_recorded}} = DeliveryLoop.status(runtime_loop())
     assert {:ok, id, :pending} = ReleaseMergeJournal.lookup_recovery(ReleaseMergeJournal, claim, evidence)
 
     assert {:ok, :dispatch} = ReleaseMergeJournal.claim(ReleaseMergeJournal, claim)
@@ -700,6 +719,51 @@ defmodule SymphonyElixir.OperatorDeliveryRuntimeTest do
     assert %{last_result: {:held, :recovery_unverified}} = DeliveryLoop.status(runtime_loop())
     assert {:ok, :not_found} = ReleaseMergeJournal.lookup_recovery(ReleaseMergeJournal, claim, %{evidence | attempt: 2})
     assert {:ok, ^id, :pending} = ReleaseMergeJournal.lookup_recovery(ReleaseMergeJournal, claim, evidence)
+    refute_received {:unsafe_operation, _}
+  end
+
+  test "exhausted handoff stays held without reaching the worker queue again", %{tmp_dir: dir} do
+    owner = self()
+    claim = Map.put(@candidate, :mode, :merge)
+    evidence = %{run_id: 1234, attempt: 1}
+    path = Path.join(dir, "merge.dets")
+    assert {:ok, writer} = ReleaseMergeJournal.start_link(path)
+    assert {:ok, id, :pending} = ReleaseMergeJournal.record_recovery(writer, claim, evidence)
+
+    for start <- [0, 15_000, 75_000] do
+      assert {:ok, ^id, :dispatch} = ReleaseMergeJournal.reserve_recovery(writer, claim, evidence, start)
+    end
+
+    assert :ok = GenServer.stop(writer)
+
+    config =
+      setup_config(dir, fn
+        "progress_next", args ->
+          response(args, %{"status" => "ready", "candidate" => @wire})
+
+        "progress_admission", args ->
+          send(owner, :exhausted_observed)
+          response(args, %{"status" => "failed", "kind" => "unattributed", "run_id" => 1234, "attempt" => 1})
+
+        unexpected, _ ->
+          send(owner, {:unsafe_operation, unexpected})
+          {:hold, :unknown}
+      end)
+
+    shape = %{base: @base, head: @head, tree: @tree, draft: false}
+
+    config =
+      config
+      |> put_in([:settings, :runner], fn _, args, _ -> stale_rest(args, shape, @base) end)
+      |> put_in([:command, :operations], ["progress_recovery" | @ops])
+
+    start_supervised!({OperatorDeliveryRuntime, config})
+    assert_receive :exhausted_observed, 1000
+    assert :ok = DeliveryLoop.pause(runtime_loop())
+    wait_for_tick(runtime_loop(), 100)
+    assert %{last_result: {:held, :batch_recovery_exhausted}} = DeliveryLoop.status(runtime_loop())
+    assert {:ok, ^id, :pending} = ReleaseMergeJournal.lookup_recovery(ReleaseMergeJournal, claim, evidence)
+    assert {:ok, :unclaimed} = ReleaseMergeJournal.lookup(ReleaseMergeJournal, claim)
     refute_received {:unsafe_operation, _}
   end
 
