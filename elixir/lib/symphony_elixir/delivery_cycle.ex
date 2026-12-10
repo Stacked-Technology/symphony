@@ -143,6 +143,9 @@ defmodule SymphonyElixir.DeliveryCycle do
       {:speculative, predecessor, project} when is_function(project, 0) ->
         load_projection(scope, predecessor, project, limit, adapters, admit_speculation)
 
+      {:error, reason} when reason in [:batch_recovery_requested, :recovery_unverified] ->
+        {:held, reason}
+
       {:error, {:launcher_unverified, reason}}
       when is_launcher_refusal(reason) ->
         {:held, {:launcher_unverified, reason}}

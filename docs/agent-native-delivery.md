@@ -120,6 +120,33 @@ between their members hold rather than testing a change without its required
 prerequisite. This does not automatically resolve Git conflicts or rebase
 stale changes.
 
+### Recover an already published batch with unattributed failures
+
+The scheduled delivery loop reads the operator's `progress_admission`
+attestation for each exact published candidate. Teach that observer to return
+the candidate with `status: failed`, `kind: unattributed`, `run_id`, and
+`attempt` only for a verified terminal check failure (including failures
+across multiple suites). Do not return it for an unavailable, pending, or
+canceled run. The existing admission observer must verify its durable
+admission, the exact candidate, the current run attempt, and complete scoped
+check evidence before responding.
+
+Symphony keeps the active batch and records a local recovery request with the
+status `batch_recovery_requested`. Optionally register `progress_recovery`
+on the trusted launcher to enqueue one diagnosis request in an existing
+worker queue. Deduplicate by `request_id` and only acknowledge the exact
+request after it is durable; interrupted handoffs can repeat the same ID.
+The acknowledgement is not a CI result or permission to merge. The worker
+does not get the launcher, credentials, raw logs, or release authority.
+Operators without a handoff adapter can inspect an exact request with
+`ReleaseMergeJournal.lookup_recovery/3`. No worker is started by default.
+
+Do not identify a culprit from file paths or rerun an unchanged failed
+batch. Reuse an existing exact isolated-validation path for independent
+work, or let the ordinary stale recovery rebuild after a genuine target
+branch advance. If neither can safely proceed, keep the original intent
+held until the operator has verified a safe recovery.
+
 ## Verify publication before deployment
 
 ### Prove the GitHub publisher

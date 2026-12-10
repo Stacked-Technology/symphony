@@ -44,6 +44,26 @@ defmodule SymphonyElixir.OperatorDeliveryRuntime do
   callback accepts shared `:dependency_group` deferrals with their exact
   members and interaction context. Defer the group without individual blame.
 
+  The existing `progress_admission` observer may report an exact admitted
+  terminal run that could not be attributed safely: echo the complete
+  candidate with status `failed`, kind `unattributed`, numeric `run_id`
+  and `attempt`. Only report this after verifying the current attempt and
+  its failure against the durable admission and complete scoped jobs; do not
+  report pending runs, cancellations, unavailable evidence or attributed failures
+  already handled by the operator. The scheduled loop records one recovery
+  request per exact candidate and attempt in the existing private journal and
+  does not retire the active intent, merge, start CI or speculate on it.
+
+  Optional `progress_recovery` receives the exact candidate, numeric run and
+  attempt and a stable `request_id`, with kind `unattributed`. It may place
+  a diagnosis request in an existing worker queue, without credentials,
+  release capabilities, logs or automatic attribution. Deduplicate durably
+  by request ID before acknowledging with the identical payload plus status
+  `accepted`. The runtime can safely resume an unacknowledged handoff after a
+  timeout or restart, and does not replay an acknowledged request. Rebuilding
+  or releasing any independent work still requires ordinary exact validation
+  and authorization, including existing stale recovery when the target moves.
+
   Set `:integration_window` to an IntegrationWindow policy without
   `:max_batch` and register `delivery_window`. Delivery's existing batch size
   supplies the cap. For ready inventory the request contains the exact
@@ -218,6 +238,9 @@ defmodule SymphonyElixir.OperatorDeliveryRuntime do
       {:ok, {:merged, commit}} ->
         finish(config, scope, json, commit)
 
+      {:hold, {:unattributed_failure, evidence}} ->
+        request_failure_recovery(config, journal, candidate, json, evidence)
+
       {:hold, :stale_candidate} ->
         recover_stale(config, journal, progress, scope, json, candidate)
 
@@ -229,6 +252,34 @@ defmodule SymphonyElixir.OperatorDeliveryRuntime do
 
       _ ->
         {:error, :pending_progress}
+    end
+  end
+
+  defp request_failure_recovery(config, journal, candidate, json, evidence) do
+    claim = Map.put(candidate, :mode, config.settings.mode)
+
+    case ReleaseMergeJournal.record_recovery(journal, claim, evidence) do
+      {:ok, id, :pending} ->
+        maybe_handoff(config, journal, claim, json, id, evidence)
+        {:error, :batch_recovery_requested}
+
+      {:ok, _id, :handed_off} ->
+        {:error, :batch_recovery_requested}
+
+      _ ->
+        {:error, :recovery_unverified}
+    end
+  end
+
+  defp maybe_handoff(config, journal, claim, json, id, %{run_id: run, attempt: attempt} = evidence) do
+    if "progress_recovery" in config.command.operations do
+      params = %{"candidate" => json, "kind" => "unattributed", "run_id" => run, "attempt" => attempt, "request_id" => id}
+      accepted = Map.put(params, "status", "accepted")
+
+      case request(config, "progress_recovery", params) do
+        {:ok, ^accepted} -> ReleaseMergeJournal.acknowledge_recovery(journal, claim, evidence)
+        _ -> :hold
+      end
     end
   end
 

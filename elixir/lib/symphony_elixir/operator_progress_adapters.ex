@@ -133,6 +133,10 @@ defmodule SymphonyElixir.OperatorProgressAdapters do
       {:ok, %{"status" => "passed", "evidence" => id} = response} when map_size(response) == 3 ->
         trusted_attestation(candidate, :passed, id)
 
+      {:ok, %{"status" => "failed", "kind" => "unattributed", "run_id" => run, "attempt" => attempt} = response}
+      when map_size(response) == 5 and run in 1..9_007_199_254_740_991 and attempt in 1..2_147_483_647 ->
+        {:ok, %{candidate: candidate, outcome: :unattributed_failure, run_id: run, attempt: attempt}}
+
       _ ->
         :unknown
     end
