@@ -17,6 +17,8 @@ defmodule SymphonyElixir.ReleaseMergeJournal do
   alias SymphonyElixir.GitHub.BranchName
 
   @table __MODULE__
+  @recovery_attempts 3
+  @recovery_backoff_ms {15_000, 60_000, 0}
   @type candidate :: %{
           optional(:mode) => :squash | :merge,
           repository: String.t(),
@@ -38,6 +40,28 @@ defmodule SymphonyElixir.ReleaseMergeJournal do
         }
   @type failure :: {:error, atom()}
   @type state :: :unclaimed | :uncertain | {:confirmed, String.t()}
+  @type recovery_evidence :: %{run_id: pos_integer(), attempt: pos_integer()}
+  @type recovery_status :: :pending | :handed_off
+
+  @doc "Persist a bounded, exact recovery request without taking or clearing a merge claim."
+  @spec record_recovery(GenServer.server(), candidate(), recovery_evidence()) ::
+          {:ok, String.t(), recovery_status()} | failure()
+  def record_recovery(server, candidate, evidence), do: GenServer.call(server, {:recover, candidate, evidence, :record})
+
+  @doc "Read back one exact request from the operator's durable recovery outbox."
+  @spec lookup_recovery(GenServer.server(), candidate(), recovery_evidence()) ::
+          {:ok, String.t(), recovery_status()} | {:ok, :not_found} | failure()
+  def lookup_recovery(server, candidate, evidence), do: GenServer.call(server, {:recover, candidate, evidence, :lookup})
+
+  @doc "Reserve a bounded handoff attempt before sending; cooldown and exhaustion survive restart."
+  @spec reserve_recovery(GenServer.server(), candidate(), recovery_evidence(), non_neg_integer()) ::
+          {:ok, String.t(), :dispatch | :backoff | :exhausted | :handed_off} | failure()
+  def reserve_recovery(server, candidate, evidence, now), do: GenServer.call(server, {:recover, candidate, evidence, {:reserve, now}})
+
+  @doc "Record a verified handoff acknowledgement for the same request."
+  @spec acknowledge_recovery(GenServer.server(), candidate(), recovery_evidence()) ::
+          {:ok, String.t(), recovery_status()} | failure()
+  def acknowledge_recovery(server, candidate, evidence), do: GenServer.call(server, {:recover, candidate, evidence, :acknowledge})
 
   @doc "Start the sole journal owner and reject automatic repair on uncertain storage."
   @spec start_link(Path.t()) :: GenServer.on_start()
@@ -98,6 +122,84 @@ defmodule SymphonyElixir.ReleaseMergeJournal do
       end
 
     {:reply, result, table}
+  end
+
+  def handle_call({:recover, input, evidence, operation}, _from, table) do
+    result =
+      with {:ok, candidate} <- identity(input),
+           {:ok, run, attempt} <- recovery_evidence(evidence),
+           :ok <- recovery_allowed(table, candidate, operation) do
+        recovery(table, candidate, run, attempt, operation)
+      end
+
+    {:reply, result, table}
+  end
+
+  defp recovery_allowed(_table, _candidate, :lookup), do: :ok
+
+  defp recovery_allowed(table, candidate, _operation) do
+    case read(table, slot(candidate), candidate) do
+      {:ok, :unclaimed} -> :ok
+      _ -> {:error, :merge_claim_not_clear}
+    end
+  end
+
+  defp recovery_evidence(%{run_id: run, attempt: attempt} = evidence)
+       when map_size(evidence) == 2 and run in 1..9_007_199_254_740_991 and attempt in 1..2_147_483_647,
+       do: {:ok, run, attempt}
+
+  defp recovery_evidence(_), do: {:error, :invalid_recovery_evidence}
+
+  defp recovery(table, candidate, run, attempt, operation) do
+    key = {:recovery, candidate, run, attempt}
+    id = :crypto.hash(:sha256, :erlang.term_to_binary(key, [:deterministic])) |> Base.encode16(case: :lower)
+
+    case :dets.lookup(table, key) do
+      [] -> init_recovery(table, key, id, operation)
+      [{^key, record}] -> progress_recovery(table, key, id, record, operation)
+    end
+  end
+
+  defp init_recovery(_table, _key, _id, :lookup), do: {:ok, :not_found}
+  defp init_recovery(table, key, id, :record), do: save_recovery(table, key, id, {1, :pending, 0, 0}, :pending)
+  defp init_recovery(_table, _key, _id, _operation), do: {:error, :recovery_not_found}
+
+  defp progress_recovery(table, key, id, {1, :pending, used, next}, {:reserve, now})
+       when used in 0..@recovery_attempts and is_integer(next) and next >= 0 and is_integer(now) and now >= 0 do
+    cond do
+      used == @recovery_attempts ->
+        {:ok, id, :exhausted}
+
+      now < next ->
+        {:ok, id, :backoff}
+
+      true ->
+        after_wait = now + elem(@recovery_backoff_ms, used)
+        save_recovery(table, key, id, {1, :pending, used + 1, after_wait}, :dispatch)
+    end
+  end
+
+  defp progress_recovery(table, key, id, {1, :pending, used, next}, :acknowledge)
+       when used in 1..@recovery_attempts and is_integer(next) and next >= 0,
+       do: save_recovery(table, key, id, {1, :handed_off, used, next}, :handed_off)
+
+  defp progress_recovery(_table, _key, _id, {1, :pending, 0, 0}, :acknowledge), do: {:error, :recovery_not_dispatched}
+
+  defp progress_recovery(_table, _key, id, {1, :pending, used, next}, operation)
+       when used in 0..@recovery_attempts and is_integer(next) and next >= 0 and operation in [:record, :lookup],
+       do: {:ok, id, :pending}
+
+  defp progress_recovery(_table, _key, id, {1, :handed_off, used, next}, _operation)
+       when used in 1..@recovery_attempts and is_integer(next) and next >= 0,
+       do: {:ok, id, :handed_off}
+
+  defp progress_recovery(_table, _key, _id, _record, _operation), do: {:error, :merge_journal_unavailable}
+
+  defp save_recovery(table, key, id, record, result) do
+    case persist(:dets.insert(table, {key, record}), table, result) do
+      {:ok, ^result} -> {:ok, id, result}
+      error -> error
+    end
   end
 
   defp read(table, slot, candidate) do

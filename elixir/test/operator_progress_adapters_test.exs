@@ -88,6 +88,25 @@ defmodule SymphonyElixir.OperatorProgressAdaptersTest do
     end
   end
 
+  test "only a bounded, exact unattributed terminal admission failure is actionable" do
+    fixed = %{"kind" => "unattributed", "run_id" => 1234, "attempt" => 2}
+    a = build(fn "progress_admission", %{"candidate" => exact} -> reply(exact, "failed", fixed) end)
+
+    assert {:ok, %{candidate: @candidate, outcome: :unattributed_failure, run_id: 1234, attempt: 2}} =
+             a.admission.(@candidate)
+
+    for invalid <- [
+          %{},
+          %{fixed | "run_id" => "raw CLI output"},
+          %{fixed | "attempt" => 0},
+          %{fixed | "kind" => "cancelled"},
+          Map.put(fixed, "error", "untrusted log text")
+        ] do
+      a = build(fn "progress_admission", %{"candidate" => exact} -> reply(exact, "failed", invalid) end)
+      assert :unknown = a.admission.(@candidate)
+    end
+  end
+
   test "config scopes cannot be omitted or malformed" do
     bad = {:error, :invalid_progress_adapter_settings}
     assert bad == OperatorProgressAdapters.build(nil, @plan)

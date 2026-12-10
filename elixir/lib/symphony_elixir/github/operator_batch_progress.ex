@@ -26,7 +26,10 @@ defmodule SymphonyElixir.GitHub.OperatorBatchProgress do
           tree: String.t()
         }
 
-  @type result :: {:ok, :ready | {:merged, String.t()}} | {:hold, atom()} | {:error, atom()}
+  @type result ::
+          {:ok, :ready | {:merged, String.t()}}
+          | {:hold, atom() | {:unattributed_failure, ReleaseMergeJournal.recovery_evidence()}}
+          | {:error, atom()}
   @types_by_callback [read: 1, policy: 3, claim: 2, mark_ready: 1, request_admission: 1, admission: 1, review: 1]
 
   @doc """
@@ -45,7 +48,10 @@ defmodule SymphonyElixir.GitHub.OperatorBatchProgress do
       bounded writes, no retries; their return values are not evidence.
     * `admission.(candidate)`: `:not_requested` to consider a first request,
       or `{:ok, %{candidate: exact, outcome: :passed, evidence: id}}` for
-      verified success. Anything else holds.
+      verified success. A verified terminal failure with no safe attribution
+      is `{:ok, %{candidate: exact, outcome: :unattributed_failure, run_id: id,
+      attempt: n}}`. Pending or unknown failures are never attributed.
+      Anything other than verified success holds.
     * `review.(candidate)`: `{:ok, %{candidate: exact, outcome: :approved,
       evidence: id}}` for independent verification, anything else holds.
 
@@ -121,6 +127,10 @@ defmodule SymphonyElixir.GitHub.OperatorBatchProgress do
 
       {:ok, %{candidate: ^candidate, outcome: :passed, evidence: id} = admission} when is_binary(id) and id != "" ->
         merge(settings, candidate, journal, adapters, observation, admission)
+
+      {:ok, %{candidate: ^candidate, outcome: :unattributed_failure, run_id: run, attempt: attempt} = failure}
+      when map_size(failure) == 4 and run in 1..9_007_199_254_740_991 and attempt in 1..2_147_483_647 ->
+        {:hold, {:unattributed_failure, %{run_id: run, attempt: attempt}}}
 
       _ ->
         {:hold, :admission_unverified}

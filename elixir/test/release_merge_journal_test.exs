@@ -61,6 +61,49 @@ defmodule SymphonyElixir.ReleaseMergeJournalTest do
   end
 
   @tag :tmp_dir
+  test "recovery requests are distinct from merge claims and validate exact evidence", %{tmp_dir: dir} do
+    server = start_supervised!({Journal, Path.join(dir, "merge.dets")})
+    evidence = %{run_id: 1234, attempt: 2}
+    assert {:error, :invalid_recovery_evidence} = Journal.record_recovery(server, @candidate, %{evidence | run_id: 0})
+    assert {:error, :recovery_not_found} = Journal.acknowledge_recovery(server, @candidate, evidence)
+    assert {:ok, id, :pending} = Journal.record_recovery(server, @candidate, evidence)
+    assert {:ok, ^id, :pending} = Journal.record_recovery(server, @candidate, evidence)
+    assert {:error, :recovery_not_dispatched} = Journal.acknowledge_recovery(server, @candidate, evidence)
+    assert {:ok, ^id, :dispatch} = Journal.reserve_recovery(server, @candidate, evidence, 0)
+    assert {:ok, ^id, :handed_off} = Journal.acknowledge_recovery(server, @candidate, evidence)
+    assert {:ok, ^id, :handed_off} = Journal.acknowledge_recovery(server, @candidate, evidence)
+    assert {:ok, other, :pending} = Journal.record_recovery(server, @candidate, %{evidence | attempt: 3})
+    refute id == other
+    assert {:ok, :unclaimed} = Journal.lookup(server, @candidate)
+    assert {:ok, :dispatch} = Journal.claim(server, @candidate)
+    assert {:error, :merge_claim_not_clear} = Journal.record_recovery(server, @candidate, %{evidence | attempt: 4})
+    assert {:ok, ^id, :handed_off} = Journal.lookup_recovery(server, @candidate, evidence)
+  end
+
+  @tag :tmp_dir
+  test "handoff cooldown and three-attempt total survive journal restart", %{tmp_dir: dir} do
+    path = Path.join(dir, "merge.dets")
+    assert {:ok, first} = Journal.start_link(path)
+    evidence = %{run_id: 1234, attempt: 2}
+    assert {:ok, id, :pending} = Journal.record_recovery(first, @candidate, evidence)
+    assert {:ok, ^id, :dispatch} = Journal.reserve_recovery(first, @candidate, evidence, 5000)
+    assert {:ok, ^id, :backoff} = Journal.reserve_recovery(first, @candidate, evidence, 19_999)
+    :ok = GenServer.stop(first)
+
+    assert {:ok, replay} = Journal.start_link(path)
+    assert {:ok, ^id, :backoff} = Journal.reserve_recovery(replay, @candidate, evidence, 19_999)
+    assert {:ok, ^id, :dispatch} = Journal.reserve_recovery(replay, @candidate, evidence, 20_000)
+    assert {:ok, ^id, :backoff} = Journal.reserve_recovery(replay, @candidate, evidence, 79_999)
+    assert {:ok, ^id, :dispatch} = Journal.reserve_recovery(replay, @candidate, evidence, 80_000)
+    :ok = GenServer.stop(replay)
+
+    server = start_supervised!({Journal, path})
+    assert {:ok, ^id, :exhausted} = Journal.reserve_recovery(server, @candidate, evidence, 900_000)
+    assert {:ok, ^id, :handed_off} = Journal.acknowledge_recovery(server, @candidate, evidence)
+    assert {:ok, ^id, :handed_off} = Journal.reserve_recovery(server, @candidate, evidence, 900_001)
+  end
+
+  @tag :tmp_dir
   test "confirmation refuses unclaimed, wrong-snapshot and unverified evidence", %{tmp_dir: dir} do
     server = start_supervised!({Journal, Path.join(dir, "merge.dets")})
     assert {:error, :merge_attempt_not_found} = Journal.confirm(server, @candidate, @evidence)
@@ -112,6 +155,11 @@ defmodule SymphonyElixir.ReleaseMergeJournalTest do
     assert :ok = :dets.insert(Journal, {slot, :invalid})
     assert {:error, :merge_journal_unavailable} = Journal.claim(server, @candidate)
     assert :ok = :dets.delete(Journal, slot)
+    evidence = %{run_id: 1234, attempt: 1}
+    recovery = {:recovery, normalized, 1234, 1}
+    assert :ok = :dets.insert(Journal, {recovery, :invalid})
+    assert {:error, :merge_journal_unavailable} = Journal.record_recovery(server, @candidate, evidence)
+    assert :ok = :dets.delete(Journal, recovery)
 
     assert Journal ==
              :sys.replace_state(server, fn table ->
@@ -121,6 +169,7 @@ defmodule SymphonyElixir.ReleaseMergeJournalTest do
              end)
 
     assert {:error, :merge_journal_unavailable} = Journal.claim(server, @candidate)
+    assert {:error, :merge_journal_unavailable} = Journal.record_recovery(server, @candidate, evidence)
   end
 
   @tag :tmp_dir
