@@ -255,6 +255,10 @@ codex:
   task commits, or `local_first` for local intake through `hooks.submit_changeset`. A trusted caller
   supplies the exact commits and adapters to the batch executor. See the
   [delivery configuration and examples](../docs/agent-native-delivery.md#configure-delivery-in-workflowmd).
+  If the trusted delivery helper cannot be verified, Symphony holds delivery and logs the reason
+  once per change in status. Restore the helper with the permissions specified by your deployment;
+  do not weaken the trust guard. Launcher paths, command output, and payloads are not included.
+  The next delivery check reads durable state again, rather than retrying an uncertain write.
 - `server.port` or CLI `--port` enables the optional Phoenix LiveView dashboard and JSON API at
   `/`, `/api/v1/state`, `/api/v1/<issue_identifier>`, and `/api/v1/refresh`.
 

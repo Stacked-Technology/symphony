@@ -77,6 +77,14 @@ defmodule SymphonyElixir.OperatorDeliveryAdaptersTest do
     assert @withdrawn == a.finish.(@scope, @intent, :unknown)
   end
 
+  test "reports only known launcher diagnostics through the delivery cycle" do
+    settings = %{mode: :local_first, scope: @scope, batch_size: 2}
+    known = adapters(fn "delivery_load", _ -> {:error, {:launcher_unverified, :launcher_guard_rejected}} end)
+    unknown = adapters(fn "delivery_load", _ -> {:error, {:launcher_unverified, "/private/source"}} end)
+    assert DeliveryCycle.tick(settings, known) == {:held, {:launcher_unverified, :launcher_guard_rejected}}
+    assert DeliveryCycle.tick(settings, unknown) == {:held, :state_unavailable}
+  end
+
   test "failure recording and pending resumption are bound to original candidate and intent" do
     for kind <- ["fails_alone", "interaction"] do
       route = %{"id" => "issue", "commit" => @change, "kind" => kind}

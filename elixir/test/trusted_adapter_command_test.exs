@@ -57,6 +57,17 @@ defmodule SymphonyElixir.TrustedAdapterCommandTest do
     assert Adapter.run(plan, "snapshot", %{}) == {:error, :launcher_unverified}
   end
 
+  test "explains an operator guard refusing a mode without starting the launcher", %{plan: plan} do
+    fixture(plan, ~s(printf '{}\n'))
+    strict_guard = fn path -> if Bitwise.band(File.stat!(path).mode, 0o777) == 0o700, do: :ok, else: :error end
+    strict = %{plan | guard: strict_guard}
+    File.chmod!(plan.launcher, 0o755)
+    assert Adapter.run_diagnostic(strict, "snapshot", %{}) == {:error, {:launcher_unverified, :launcher_guard_rejected}}
+    assert Adapter.run(strict, "snapshot", %{}) == {:error, :launcher_unverified}
+    File.chmod!(plan.launcher, 0o700)
+    assert Adapter.run_diagnostic(strict, "snapshot", %{}) == {:ok, %{}}
+  end
+
   test "holds unknown on nonzero, malformed, unexpected shape or oversized output", %{plan: plan} do
     for script <- [
           ~s(printf '{}\n'; exit 1),

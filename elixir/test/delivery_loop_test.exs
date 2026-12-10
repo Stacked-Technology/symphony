@@ -68,6 +68,37 @@ defmodule SymphonyElixir.DeliveryLoopTest do
     refute_receive {:timer, _, {:delivery_tick, _}, 0, _}, 10
   end
 
+  test "reports the guard refusal once and continues checking the durable state" do
+    parent = self()
+    result = {:held, {:launcher_unverified, :launcher_guard_rejected}}
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        pid =
+          start_supervised!(
+            {DeliveryLoop,
+             opts(:launcher,
+               load: fn _, _ ->
+                 send(parent, :load_checked)
+                 {:error, {:launcher_unverified, :launcher_guard_rejected}}
+               end
+             )}
+          )
+
+        assert_receive {:timer, ^pid, {:delivery_tick, _} = first, 0, _}
+        send(pid, first)
+        assert_receive :load_checked
+        assert_receive {:timer, ^pid, {:delivery_tick, _} = second, 30, _}
+        assert %{paused: false, last_result: ^result} = DeliveryLoop.status(pid)
+        send(pid, second)
+        assert_receive :load_checked
+        assert_receive {:timer, ^pid, {:delivery_tick, _}, 30, _}
+      end)
+
+    assert length(Regex.scan(~r/Delivery held by launcher verification/, log)) == 1
+    assert log =~ "security guard refused the delivery helper"
+  end
+
   test "cancels a pending tick and uses a new token after resuming" do
     pid = start_supervised!({DeliveryLoop, opts(:resume)})
     assert_receive {:timer, ^pid, {:delivery_tick, _} = start, 0, timer}

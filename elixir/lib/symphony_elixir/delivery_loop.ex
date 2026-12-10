@@ -17,6 +17,8 @@ defmodule SymphonyElixir.DeliveryLoop do
 
   use GenServer, restart: :transient
 
+  require Logger
+
   alias SymphonyElixir.DeliveryCycle
 
   @type timer :: {reference(), reference()}
@@ -144,6 +146,7 @@ defmodule SymphonyElixir.DeliveryLoop do
   def handle_info({:DOWN, monitor, :process, pid, reason}, %{worker: %{monitor: monitor, pid: pid} = worker} = state) do
     cancel(state.clock, worker.timer)
     result = outcome(worker.outcome, reason)
+    report_launcher_hold(state.last_result, result)
     {:noreply, schedule(%{state | worker: nil, last_result: result}, next_delay(result, state.interval))}
   end
 
@@ -167,6 +170,23 @@ defmodule SymphonyElixir.DeliveryLoop do
   defp outcome({:result, result}, :normal), do: result
   defp outcome(:timed_out, _), do: {:held, :tick_timed_out}
   defp outcome(_, _), do: {:held, :tick_failed}
+
+  defp report_launcher_hold(previous, {:held, {:launcher_unverified, reason}} = result)
+       when previous != result do
+    explanation =
+      case reason do
+        :launcher_missing -> "configured delivery helper is missing"
+        :launcher_not_regular -> "configured delivery helper is not a regular file"
+        :launcher_wrong_owner -> "configured delivery helper has the wrong owner"
+        :launcher_unsafe_mode -> "configured delivery helper is not executable or is writable by others"
+        :launcher_guard_rejected -> "the operator's security guard refused the delivery helper; check its installation and permissions"
+        :launcher_check_failed -> "could not verify the configured delivery helper"
+      end
+
+    Logger.warning("Delivery held by launcher verification: " <> explanation)
+  end
+
+  defp report_launcher_hold(_, _), do: :ok
 
   defp next_delay({:waiting, {:until_ms, deadline}}, interval) do
     remaining = deadline - System.monotonic_time(:millisecond)
