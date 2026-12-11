@@ -10,14 +10,35 @@ defmodule SymphonyElixir.Codex.DynamicTool do
     Tracker.execute_bound_agent_tool(binding, tool, arguments, opts)
   end
 
-  @spec bind() :: map()
-  def bind do
+  @completion_tool "symphony_finish_work"
+
+  @spec completion_tool() :: String.t()
+  def completion_tool, do: @completion_tool
+
+  @spec bind(boolean()) :: map()
+  def bind(enable_completion \\ false) do
     binding = Tracker.bind_agent_tools()
 
-    if Config.settings!().agent.blocker_store_path do
-      %{binding | tool_specs: binding.tool_specs ++ [OperatorBlockers.tool_spec()]}
-    else
-      binding
-    end
+    blocker =
+      if Config.settings!().agent.blocker_store_path, do: [OperatorBlockers.tool_spec()], else: []
+
+    completion =
+      if enable_completion do
+        [
+          %{
+            "name" => @completion_tool,
+            "description" => "Signal that local work is committed and ready for the trusted submission hook. Report downstream checks in your final answer, not as worker blockers.",
+            "inputSchema" => %{
+              "type" => "object",
+              "properties" => %{},
+              "additionalProperties" => false
+            }
+          }
+        ]
+      else
+        []
+      end
+
+    %{binding | tool_specs: binding.tool_specs ++ blocker ++ completion}
   end
 end

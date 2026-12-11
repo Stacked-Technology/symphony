@@ -4,7 +4,7 @@ defmodule SymphonyElixir.AgentRunner do
   """
 
   require Logger
-  alias SymphonyElixir.Codex.{AppServer, IssueProfile}
+  alias SymphonyElixir.Codex.{AppServer, DynamicTool, IssueProfile}
   alias SymphonyElixir.{Config, PromptBuilder, Tracker, Workspace}
   alias SymphonyElixir.Tracker.Issue
 
@@ -96,7 +96,11 @@ defmodule SymphonyElixir.AgentRunner do
     max_turns = Keyword.get(opts, :max_turns, Config.settings!().agent.max_turns)
     issue_state_fetcher = Keyword.get(opts, :issue_state_fetcher, &Tracker.fetch_issues_by_ids/1)
 
-    session_opts = [worker_host: worker_host, issue_profile: Keyword.fetch!(opts, :issue_profile)]
+    session_opts = [
+      worker_host: worker_host,
+      issue_profile: Keyword.fetch!(opts, :issue_profile),
+      enable_completion: is_nil(worker_host) and Config.settings!().delivery.mode == :local_first
+    ]
 
     with {:ok, session} <- AppServer.start_session(workspace, session_opts) do
       try do
@@ -109,6 +113,15 @@ defmodule SymphonyElixir.AgentRunner do
 
   defp do_run_codex_turns(app_session, workspace, issue, codex_update_recipient, opts, issue_state_fetcher, turn_number, max_turns) do
     prompt = build_turn_prompt(issue, opts, turn_number, max_turns)
+    completion_tool = DynamicTool.completion_tool()
+
+    prompt =
+      if Enum.any?(app_session.dynamic_tool_binding.tool_specs, &(&1["name"] == completion_tool)) do
+        prompt <>
+          "\nUse #{completion_tool} once local work is committed and ready for trusted submission. Finish the turn normally; report downstream checks without blocking local work."
+      else
+        prompt
+      end
 
     with {:ok, turn_session} <-
            AppServer.run_turn(
@@ -121,6 +134,12 @@ defmodule SymphonyElixir.AgentRunner do
       Logger.info("Completed agent run for #{issue_context(issue)} session_id=#{turn_session[:session_id]} workspace=#{workspace} turn=#{turn_number}/#{max_turns}")
 
       case continue_with_issue?(issue, issue_state_fetcher) do
+        {status, _refreshed_issue}
+        when status in [:continue, :done] and turn_session.local_work_finished ->
+          Logger.info("Local work finished for #{issue_context(issue)}; invoking trusted submission")
+
+          :ok
+
         {:continue, refreshed_issue} when turn_number < max_turns ->
           Logger.info("Continuing agent run for #{issue_context(refreshed_issue)} after normal turn completion turn=#{turn_number}/#{max_turns}")
 

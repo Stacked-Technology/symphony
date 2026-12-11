@@ -35,6 +35,7 @@ defmodule SymphonyElixir.Orchestrator do
       :tick_timer_ref,
       :tick_token,
       :blocker_store,
+      :dispatch_status,
       task_supervisor: SymphonyElixir.TaskSupervisor,
       running: %{},
       completed: MapSet.new(),
@@ -281,44 +282,44 @@ defmodule SymphonyElixir.Orchestrator do
     else
       {:error, :missing_linear_api_token} ->
         Logger.error("Tracker API token missing in WORKFLOW.md")
-        state
+        %{state | dispatch_status: :tracker_error}
 
       {:error, :missing_linear_project_slug} ->
         Logger.error("Tracker project scope missing in WORKFLOW.md")
-        state
+        %{state | dispatch_status: :tracker_error}
 
       {:error, :missing_tracker_kind} ->
         Logger.error("Tracker kind missing in WORKFLOW.md")
 
-        state
+        %{state | dispatch_status: :tracker_error}
 
       {:error, {:unsupported_tracker_kind, kind}} ->
         Logger.error("Unsupported tracker kind in WORKFLOW.md: #{inspect(kind)}")
 
-        state
+        %{state | dispatch_status: :tracker_error}
 
       {:error, {:invalid_workflow_config, message}} ->
         Logger.error("Invalid WORKFLOW.md config: #{message}")
-        state
+        %{state | dispatch_status: :tracker_error}
 
       {:error, {:missing_workflow_file, path, reason}} ->
         Logger.error("Missing WORKFLOW.md at #{path}: #{inspect(reason)}")
-        state
+        %{state | dispatch_status: :tracker_error}
 
       {:error, :workflow_front_matter_not_a_map} ->
         Logger.error("Failed to parse WORKFLOW.md: workflow front matter must decode to a map")
-        state
+        %{state | dispatch_status: :tracker_error}
 
       {:error, {:workflow_parse_error, reason}} ->
         Logger.error("Failed to parse WORKFLOW.md: #{inspect(reason)}")
-        state
+        %{state | dispatch_status: :tracker_error}
 
       {:error, reason} ->
         Logger.error("Failed to fetch from issue tracker: #{inspect(reason)}")
-        state
+        %{state | dispatch_status: :tracker_error}
 
       false ->
-        state
+        %{state | dispatch_status: :no_capacity}
     end
   end
 
@@ -826,15 +827,51 @@ defmodule SymphonyElixir.Orchestrator do
     active_states = active_state_set()
     terminal_states = terminal_state_set()
 
-    issues
-    |> sort_issues_for_dispatch(Config.settings!())
-    |> Enum.reduce(state, fn issue, state_acc ->
-      if should_dispatch_issue?(issue, state_acc, active_states, terminal_states) do
-        dispatch_issue(state_acc, issue)
-      else
-        state_acc
-      end
-    end)
+    {updated, attempted?} =
+      issues
+      |> sort_issues_for_dispatch(Config.settings!())
+      |> Enum.reduce({state, false}, fn issue, {state_acc, attempted?} ->
+        if should_dispatch_issue?(issue, state_acc, active_states, terminal_states) do
+          {dispatch_issue(state_acc, issue), true}
+        else
+          {state_acc, attempted?}
+        end
+      end)
+
+    record_dispatch_status(
+      updated,
+      attempted?,
+      map_size(updated.running) > map_size(state.running)
+    )
+  end
+
+  @doc false
+  @spec record_dispatch_status_for_test(term(), boolean(), boolean()) :: term()
+  def record_dispatch_status_for_test(state, attempted?, started?),
+    do: record_dispatch_status(state, attempted?, started?)
+
+  defp record_dispatch_status(state, attempted?, started?) do
+    next = classify_dispatch_status(state, attempted?, started?)
+
+    if state.dispatch_status != next and next != :working do
+      message =
+        "Worker dispatch status: #{next} running=#{map_size(state.running)} " <>
+          "held=#{map_size(state.blocked)} retrying=#{map_size(state.retry_attempts)}"
+
+      if next == :eligible_not_dispatched, do: Logger.warning(message), else: Logger.info(message)
+    end
+
+    %{state | dispatch_status: next}
+  end
+
+  defp classify_dispatch_status(state, attempted?, started?) do
+    cond do
+      started? or available_slots(state) <= 0 -> :working
+      attempted? -> :eligible_not_dispatched
+      map_size(state.blocked) > 0 -> :operator_hold
+      map_size(state.retry_attempts) > 0 -> :retry_wait
+      true -> :no_eligible_work
+    end
   end
 
   defp sort_issues_for_dispatch(issues, settings) when is_list(issues) do
@@ -1554,6 +1591,7 @@ defmodule SymphonyElixir.Orchestrator do
        rate_limits: Map.get(state, :codex_rate_limits),
        polling: %{
          checking?: state.poll_check_in_progress == true,
+         dispatch_status: state.dispatch_status,
          next_poll_in_ms: next_poll_in_ms(state.next_poll_due_at_ms, now_ms),
          poll_interval_ms: state.poll_interval_ms
        }

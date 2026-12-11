@@ -41,7 +41,7 @@ defmodule SymphonyElixir.Codex.AppServer do
   def start_session(workspace, opts \\ []) do
     worker_host = Keyword.get(opts, :worker_host)
     profile = Keyword.get(opts, :issue_profile)
-    dynamic_tool_binding = DynamicTool.bind()
+    dynamic_tool_binding = DynamicTool.bind(Keyword.get(opts, :enable_completion, false))
 
     with {:ok, expanded_workspace} <- validate_workspace_cwd(workspace, worker_host),
          {:ok, port} <- start_port(expanded_workspace, worker_host, dynamic_tool_binding) do
@@ -91,14 +91,8 @@ defmodule SymphonyElixir.Codex.AppServer do
       ) do
     on_message = Keyword.get(opts, :on_message, &default_on_message/1)
 
-    tool_executor =
-      Keyword.get(opts, :tool_executor, fn tool, arguments ->
-        if tool == SymphonyElixir.OperatorBlockers.tool_name() && is_function(opts[:report_blocker], 1) do
-          report_operator_blocker(arguments, opts[:report_blocker])
-        else
-          DynamicTool.execute(tool, arguments, dynamic_tool_binding, issue: issue)
-        end
-      end)
+    completion_ref = make_ref()
+    tool_executor = turn_tool_executor(dynamic_tool_binding, issue, completion_ref, opts)
 
     agent = Config.settings!().agent
     timing = WorkTime.start(agent.work_time_log_dir, agent.work_time_include_issue_details)
@@ -121,6 +115,7 @@ defmodule SymphonyElixir.Codex.AppServer do
 
         result = await_turn_completion(port, on_message, tool_executor, auto_approve_requests)
         WorkTime.finish(timing, issue, thread_id, turn_id, result)
+        local_work_finished = consume_local_completion(completion_ref, false)
 
         case result do
           {:ok, result, _status} ->
@@ -129,6 +124,7 @@ defmodule SymphonyElixir.Codex.AppServer do
             {:ok,
              %{
                result: result,
+               local_work_finished: local_work_finished,
                session_id: session_id,
                thread_id: thread_id,
                turn_id: turn_id
@@ -749,6 +745,43 @@ defmodule SymphonyElixir.Codex.AppServer do
          _auto_approve_requests
        ) do
     :unhandled
+  end
+
+  defp turn_tool_executor(dynamic_tool_binding, issue, completion_ref, opts) do
+    completion_tool = DynamicTool.completion_tool()
+
+    completion_enabled =
+      Enum.any?(dynamic_tool_binding.tool_specs, &(&1["name"] == completion_tool))
+
+    Keyword.get(opts, :tool_executor, fn tool, arguments ->
+      cond do
+        tool == completion_tool && completion_enabled && arguments == %{} ->
+          send(self(), {:local_work_finished, completion_ref})
+
+          %{
+            "success" => true,
+            "output" => "Completion noted. Finish this turn normally; the trusted hook validates and captures the work."
+          }
+
+        tool == completion_tool ->
+          %{"success" => false, "output" => "Completion tool unavailable or invalid arguments."}
+
+        tool == SymphonyElixir.OperatorBlockers.tool_name() &&
+            is_function(opts[:report_blocker], 1) ->
+          report_operator_blocker(arguments, opts[:report_blocker])
+
+        true ->
+          DynamicTool.execute(tool, arguments, dynamic_tool_binding, issue: issue)
+      end
+    end)
+  end
+
+  defp consume_local_completion(ref, found?) do
+    receive do
+      {:local_work_finished, ^ref} -> consume_local_completion(ref, true)
+    after
+      0 -> found?
+    end
   end
 
   defp report_operator_blocker(arguments, reporter) do

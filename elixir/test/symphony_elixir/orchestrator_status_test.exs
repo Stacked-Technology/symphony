@@ -1,6 +1,77 @@
 defmodule SymphonyElixir.OrchestratorStatusTest do
   use SymphonyElixir.TestSupport
 
+  test "idle visibility distinguishes holds and refuses to repeat unchanged reports" do
+    import ExUnit.CaptureLog
+
+    state = %Orchestrator.State{max_concurrent_agents: 4}
+
+    log =
+      capture_log(fn ->
+        empty = Orchestrator.record_dispatch_status_for_test(state, false, false)
+        assert empty.dispatch_status == :no_eligible_work
+        assert empty == Orchestrator.record_dispatch_status_for_test(empty, false, false)
+
+        hold =
+          Orchestrator.record_dispatch_status_for_test(
+            %{empty | blocked: %{"fixture" => %{}}},
+            false,
+            false
+          )
+
+        assert hold.dispatch_status == :operator_hold
+
+        runnable = Orchestrator.record_dispatch_status_for_test(hold, true, false)
+        assert runnable.dispatch_status == :eligible_not_dispatched
+        assert runnable == Orchestrator.record_dispatch_status_for_test(runnable, true, false)
+
+        assert Orchestrator.record_dispatch_status_for_test(runnable, true, true).dispatch_status ==
+                 :working
+      end)
+
+    for reason <- ~w(no_eligible_work operator_hold eligible_not_dispatched) do
+      assert length(Regex.scan(~r/Worker dispatch status: #{reason}/, log)) == 1
+    end
+  end
+
+  defmodule DispatchTrackerFixture do
+    def fetch_issues_by_states(_states) do
+      Application.fetch_env!(:symphony_elixir, :dispatch_tracker_fixture_result)
+    end
+  end
+
+  test "dispatch snapshot reports tracker failure instead of stale idle status and recovers" do
+    key = :linear_client_module
+    result_key = :dispatch_tracker_fixture_result
+    previous = Application.fetch_env(:symphony_elixir, key)
+
+    on_exit(fn ->
+      case previous do
+        {:ok, value} -> Application.put_env(:symphony_elixir, key, value)
+        :error -> Application.delete_env(:symphony_elixir, key)
+      end
+
+      Application.delete_env(:symphony_elixir, result_key)
+    end)
+
+    Application.put_env(:symphony_elixir, key, DispatchTrackerFixture)
+    Application.put_env(:symphony_elixir, result_key, {:ok, []})
+
+    name = Module.concat(__MODULE__, :DispatchTrackerOrchestrator)
+    pid = start_supervised!({Orchestrator, name: name})
+
+    send(pid, :run_poll_cycle)
+    assert %{polling: %{dispatch_status: :no_eligible_work}} = Orchestrator.snapshot(name, 1_000)
+
+    Application.put_env(:symphony_elixir, result_key, {:error, :fixture_unavailable})
+    send(pid, :run_poll_cycle)
+    assert %{polling: %{dispatch_status: :tracker_error}} = Orchestrator.snapshot(name, 1_000)
+
+    Application.put_env(:symphony_elixir, result_key, {:ok, []})
+    send(pid, :run_poll_cycle)
+    assert %{polling: %{dispatch_status: :no_eligible_work}} = Orchestrator.snapshot(name, 1_000)
+  end
+
   test "snapshot returns :timeout when snapshot server is unresponsive" do
     server_name = Module.concat(__MODULE__, :UnresponsiveSnapshotServer)
     parent = self()
