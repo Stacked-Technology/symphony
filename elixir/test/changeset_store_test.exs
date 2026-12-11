@@ -10,8 +10,8 @@ defmodule SymphonyElixir.ChangesetStoreTest do
     File.mkdir_p!(root)
     on_exit(fn -> File.rm_rf!(root) end)
 
-    git(root, ["init", "-b", "main", worker])
-    git(root, ["init", "--bare", durable])
+    git(root, ["init", "--object-format=sha1", "-b", "main", worker])
+    git(root, ["init", "--object-format=sha1", "--bare", durable])
     original = commit(worker, "original", "Base")
     base = commit(worker, "base", "Base")
     alice = commit(worker, "alice", "Alice")
@@ -35,6 +35,37 @@ defmodule SymphonyElixir.ChangesetStoreTest do
       candidate: %{target: "refs/heads/main", head: head, base: base},
       tree: tree
     }
+  end
+
+  test "only matching, complete SHA-1 commit bytes prove a local tree", ctx do
+    %{head: head} = ctx.candidate
+    assert {:ok, ctx.tree} == ChangesetStore.verified_commit_tree(ctx.store, "fixture/delivery", head)
+    assert :unknown == ChangesetStore.verified_commit_tree(ctx.store, "fixture/other", head)
+    assert :unknown == ChangesetStore.verified_commit_tree(ctx.store, "fixture/delivery", "main")
+    assert :unknown == ChangesetStore.verified_commit_tree(ctx.store, "fixture/delivery", String.duplicate("z", 40))
+    assert :unknown == ChangesetStore.verified_commit_tree(ctx.store, "fixture/delivery", String.duplicate("0", 40))
+
+    git(ctx.durable, ["replace", head, ctx.original])
+    assert {:ok, ctx.tree} == ChangesetStore.verified_commit_tree(ctx.store, "fixture/delivery", head)
+
+    substitute = "exec \"$real\" --git-dir \"#{ctx.durable}\" --no-replace-objects cat-file commit #{ctx.original}"
+
+    with_git_interceptor(ctx, "if [ \"$arg\" = cat-file ]; then #{substitute}; fi", fn ->
+      assert :unknown == ChangesetStore.verified_commit_tree(ctx.store, "fixture/delivery", head)
+    end)
+  end
+
+  test "local proof falls back for bounded reads and Git startup failure", ctx do
+    prove = fn -> ChangesetStore.verified_commit_tree(ctx.store, "fixture/delivery", ctx.candidate.head) end
+
+    for command <- ["printf 'not a commit\\n'; exit 0", "exec /bin/sleep 4", "exec /usr/bin/head -c 70000 /dev/zero"] do
+      with_git_interceptor(ctx, "if [ \"$arg\" = cat-file ]; then #{command}; fi", fn ->
+        assert :unknown == prove.()
+      end)
+    end
+
+    bad_store = %{ctx.store | git_dir: {:invalid, :path}}
+    assert :unknown == ChangesetStore.verified_commit_tree(bad_store, "fixture/delivery", ctx.candidate.head)
   end
 
   test "intake is idempotent and its key binds every identity field", ctx do

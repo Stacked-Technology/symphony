@@ -334,6 +334,13 @@ operator CLI transports. A record represents one HTTP client call or CLI invocat
 Retries or redirects inside either client, injected transports, external adapters,
 and worker commands are outside this count. The records do not measure GraphQL points.
 
+The supervised operator can reuse a hash-verified candidate head from its configured
+trusted `:changeset_inventory` when observing an open pull request. A missing or
+unverifiable object falls back to GitHub, and the pull request and target ref are
+still read from GitHub on each observation. Merged observations and merge checks
+use GitHub evidence. Marking a draft ready through the delivery tick uses one
+fresh authoritative readback after the mutation attempt.
+
 ### Jira Cloud adapter
 
 - Config: use `tracker.kind: jira` with provider `base_url`, `email`, `api_token`, and required
@@ -580,3 +587,31 @@ ends when the approval request reaches Symphony. Timeouts, disconnected or
 interrupted runs without an observed terminal turn, and crashes can leave
 unmeasured work; the log does not estimate it. Previously written receipts
 survive restarts; nothing is sent to the tracker automatically.
+
+### Continuous queue operation
+
+The state API includes `slots` in start order. Each occupied row has a tracker
+identifier, phase (`starting` or `session`), last event and event time. Idle
+rows report the poll result. A slot number is a display index. Reconcile by
+issue ID and current worker lease across restarts. A session alone cannot
+establish that someone is still implementing the change.
+
+For exact Done archival set `tracker.archive_done_state_id` to the workflow
+state ID, `tracker.archive_after_minutes` to 4320 and
+`agent.work_time_log_dir` to a persistent private directory outside worker
+checkouts. This mode requires an unbroken current Done interval and completion
+time at least 72 hours old, even on manually completed issues. It saves
+`intervals/<digest>.json` with the issue identity, project, state, creation,
+start, completion and interval times, and rereads the issue before archiving.
+A missing directory setting, conflicting record, failed write, changed state
+or a child issue prevents archival. Timing receipts for individual turns
+remain independent. No worker time is inferred for manually completed work.
+Queues without the exact state option retain the existing terminal policy.
+
+The operator uses a trusted bare checkout by default for hash-verified open
+head reads. An explicit changeset inventory takes precedence. Mutable GitHub
+evidence and merged commit verification remain fresh. Detailed GitHub request
+logging and detailed issue snapshots remain opt-in.
+
+See the [queue policy adapter](../docs/queue-policy.md) for deployment and
+restart requirements.

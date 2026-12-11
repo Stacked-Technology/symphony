@@ -53,7 +53,8 @@ defmodule SymphonyElixir.OperatorProgressAdapters do
 
     %{
       read: get,
-      mark_ready: fn candidate -> mark_ready(settings, candidate, get) end,
+      mark_ready: fn candidate -> mark_ready(settings, candidate, get, &OperatorMarkReady.run/3) end,
+      dispatch_ready: fn candidate -> mark_ready(settings, candidate, get, &OperatorMarkReady.dispatch/3) end,
       policy: fn action, candidate, evidence -> policy(execute, action, candidate, evidence) end,
       claim: fn action, candidate -> claim(execute, action, candidate) end,
       request_admission: fn candidate -> request_admission(execute, candidate) end,
@@ -62,7 +63,7 @@ defmodule SymphonyElixir.OperatorProgressAdapters do
     }
   end
 
-  defp mark_ready(settings, candidate, read) do
+  defp mark_ready(settings, candidate, read, dispatch) do
     if candidate?(settings, candidate) do
       options =
         settings
@@ -76,7 +77,7 @@ defmodule SymphonyElixir.OperatorProgressAdapters do
       case GenServer.start(OperatorReadyCli, options) do
         {:ok, client} ->
           try do
-            OperatorMarkReady.run(settings, candidate, %{read: read, graphql: OperatorReadyCli.transport(client)})
+            dispatch.(settings, candidate, %{read: read, graphql: OperatorReadyCli.transport(client)})
           after
             GenServer.stop(client)
           end

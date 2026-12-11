@@ -1466,6 +1466,20 @@ defmodule SymphonyElixir.Orchestrator do
     "issue_id=#{issue_id} issue_identifier=#{identifier}"
   end
 
+  defp slot_snapshot(running, state) do
+    occupied =
+      running
+      |> Enum.sort_by(&{&1.started_at, &1.identifier})
+      |> Enum.map(fn entry ->
+        phase = if is_binary(entry.session_id), do: :session, else: :starting
+        %{identifier: entry.identifier, phase: phase, event: entry.last_codex_event, at: entry.last_codex_timestamp}
+      end)
+
+    reason = if state.dispatch_status in [nil, :working], do: :awaiting_poll, else: state.dispatch_status
+    idle = List.duplicate(%{phase: :idle, reason: reason}, max(0, available_slots(state)))
+    Enum.with_index(occupied ++ idle, fn slot, index -> Map.put(slot, :slot, index + 1) end)
+  end
+
   defp available_slots(%State{} = state) do
     max(
       (state.max_concurrent_agents || Config.settings!().agent.max_concurrent_agents) -
@@ -1585,6 +1599,7 @@ defmodule SymphonyElixir.Orchestrator do
     {:reply,
      %{
        running: running,
+       slots: slot_snapshot(running, state),
        retrying: retrying,
        blocked: blocked,
        codex_totals: state.codex_totals,

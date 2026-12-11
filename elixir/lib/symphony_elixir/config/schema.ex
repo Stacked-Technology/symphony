@@ -59,6 +59,7 @@ defmodule SymphonyElixir.Config.Schema do
       field(:active_states, {:array, :string})
       field(:terminal_states, {:array, :string})
       field(:archive_after_minutes, :integer)
+      field(:archive_done_state_id, :string)
     end
 
     @spec changeset(%__MODULE__{}, map()) :: Ecto.Changeset.t()
@@ -76,11 +77,13 @@ defmodule SymphonyElixir.Config.Schema do
           :required_labels,
           :active_states,
           :terminal_states,
-          :archive_after_minutes
+          :archive_after_minutes,
+          :archive_done_state_id
         ],
         empty_values: []
       )
       |> validate_number(:archive_after_minutes, greater_than: 0)
+      |> validate_format(:archive_done_state_id, ~r/\S/, message: "must not be blank")
       |> update_change(:required_labels, fn labels ->
         labels
         |> Enum.map(&(String.trim(&1) |> String.downcase()))

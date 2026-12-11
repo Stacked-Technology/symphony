@@ -46,22 +46,39 @@ defmodule SymphonyElixir.GitHub.OperatorMarkReady do
   as `{:ok, body}`. Neither adapter may trust worker-provided evidence.
   """
   @spec run(term(), term(), term()) :: result()
-  def run(settings, candidate, %{read: read, graphql: graphql})
+  def run(settings, candidate, %{read: read} = adapters) do
+    case dispatch(settings, candidate, adapters) do
+      :attempted ->
+        case observe(read, candidate) do
+          {:ok, :draft} -> {:error, :unknown}
+          result -> result
+        end
+
+      result ->
+        result
+    end
+  end
+
+  def run(_, _, _), do: {:error, :invalid_mark_ready_request}
+
+  @doc """
+  Dispatch through the same preflight checks when the caller owns fresh readback.
+  `:attempted` means the request was sent or its outcome is uncertain. It is
+  never readiness evidence.
+  """
+  @spec dispatch(term(), term(), term()) :: :attempted | result()
+  def dispatch(settings, candidate, %{read: read, graphql: graphql})
       when is_function(read, 1) and is_function(graphql, 2) do
     with {:ok, scope} <- scope(settings, candidate),
          {:ok, :draft} <- observe(read, candidate),
          {:ok, id} <- draft_node(graphql, scope, candidate),
          {:ok, :draft} <- observe(read, candidate) do
       _reply = graphql_request(graphql, @mutation, %{"id" => id})
-
-      case observe(read, candidate) do
-        {:ok, :draft} -> {:error, :unknown}
-        result -> result
-      end
+      :attempted
     end
   end
 
-  def run(_, _, _), do: {:error, :invalid_mark_ready_request}
+  def dispatch(_, _, _), do: {:error, :invalid_mark_ready_request}
 
   defp observe(read, %{base: base} = candidate) do
     case read.(candidate) do

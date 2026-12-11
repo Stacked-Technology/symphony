@@ -210,6 +210,60 @@ defmodule SymphonyElixir.LinearArchiverTest do
     assert {:error, :check_failed} = Archiver.sweep(@tracker, nil, @now, request)
   end
 
+  @tag :tmp_dir
+  test "exact Done uses the current continuous interval, records manual time before archiving and rechecks", %{tmp_dir: dir} do
+    tracker = Map.merge(@tracker, %{archive_done_state_id: "s", time_dir: dir})
+
+    good =
+      Map.merge(issue("manual"), %{
+        "identifier" => "EX-1",
+        "startedAt" => nil,
+        "stateHistory" => %{
+          "nodes" => [%{"stateId" => "s", "startedAt" => @cutoff, "endedAt" => nil}]
+        }
+      })
+
+    reopened = put_in(good, ["stateHistory", "nodes", Access.at(0), "startedAt"], "2026-11-30T12:00:00.001Z")
+
+    request = fn q, vars, _ ->
+      cond do
+        q =~ "ArchiveCandidates" ->
+          page(["manual"], nil)
+
+        q =~ "ArchiveCheck" ->
+          assert q =~ "stateHistory(last: 1)"
+          [value | rest] = Process.get(:reads, [good])
+          Process.put(:reads, rest)
+          {:ok, %{"data" => %{"issue" => value}}}
+
+        q =~ "ArchiveTerminal" ->
+          assert q =~ "trash: false"
+          [file] = Path.wildcard(Path.join(dir, "intervals/*.json"))
+          assert %{"id" => "manual", "doneSince" => @cutoff, "startedAt" => nil} = file |> File.read!() |> Jason.decode!()
+          send(self(), :manual_archive)
+          archive_reply(%{"id" => vars.id, "archivedAt" => DateTime.to_iso8601(@now)})
+      end
+    end
+
+    for reads <- [[reopened], [put_in(good, ["state", "id"], "different")], [Map.delete(good, "stateHistory")], [good, reopened]] do
+      Process.put(:reads, reads)
+      assert :ok = Archiver.sweep(tracker, "write", @now, request)
+      refute_received :manual_archive
+    end
+
+    Process.put(:reads, [good, good])
+    assert :ok = Archiver.sweep(tracker, "write", @now, request)
+    assert_received :manual_archive
+    [file] = Path.wildcard(Path.join(dir, "intervals/*.json"))
+    File.write!(file, "unexpected")
+
+    for invalid <- [nil, file, dir] do
+      Process.put(:reads, [good])
+      assert {:error, :receipt_unavailable} = Archiver.sweep(%{tracker | time_dir: invalid}, "write", @now, request)
+      refute_received :manual_archive
+    end
+  end
+
   defp archive_reply(entity), do: {:ok, %{"data" => %{"issueArchive" => %{"success" => true, "entity" => entity}}}}
 
   defp issue(id, type \\ "completed") do
