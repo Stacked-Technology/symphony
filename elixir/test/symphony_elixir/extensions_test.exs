@@ -261,6 +261,7 @@ defmodule SymphonyElixir.ExtensionsTest do
     state_payload = json_response(conn, 200)
 
     assert state_payload == %{
+             "slots" => [%{"slot" => 1, "identifier" => "MT-HTTP", "phase" => "session"}, %{"slot" => 2, "phase" => "idle", "reason" => "retry_wait"}],
              "generated_at" => state_payload["generated_at"],
              "counts" => %{"running" => 1, "retrying" => 1, "blocked" => 1},
              "running" => [
@@ -654,6 +655,7 @@ defmodule SymphonyElixir.ExtensionsTest do
 
   defp static_snapshot do
     %{
+      slots: [%{slot: 1, identifier: "MT-HTTP", phase: :session}, %{slot: 2, phase: :idle, reason: :retry_wait}],
       running: [
         %{
           issue_id: "issue-http",

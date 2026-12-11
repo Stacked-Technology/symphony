@@ -26,7 +26,8 @@ defmodule SymphonyElixir.Linear.Archiver do
   @check """
   query SymphonyArchiveCheck($id: String!) {
     issue(id: $id) {
-      id archivedAt completedAt canceledAt
+      id identifier createdAt startedAt archivedAt completedAt canceledAt
+      stateHistory(last: 1) { nodes { stateId startedAt endedAt } }
       project { slugId }
       state { id type }
       children(first: 1, includeArchived: true) { nodes { id } }
@@ -57,7 +58,8 @@ defmodule SymphonyElixir.Linear.Archiver do
 
   @impl true
   def handle_info(:sweep, key) do
-    with {:ok, %{tracker: tracker}} <- Config.settings(),
+    with {:ok, %{tracker: tracker, agent: agent}} <- Config.settings(),
+         tracker = Map.put(tracker, :time_dir, agent.work_time_log_dir),
          :ok <- sweep(tracker, key, DateTime.utc_now(), &request/3) do
       :ok
     else
@@ -83,7 +85,7 @@ defmodule SymphonyElixir.Linear.Archiver do
 
     with true <- is_binary(token) and token != "",
          {:ok, ids} <- candidates(gql, project, cutoff, nil, %{}, MapSet.new()) do
-      archive_candidates(ids, gql, project, cutoff)
+      archive_candidates(ids, gql, tracker, cutoff)
     else
       false -> {:error, :missing_token}
       {:error, _} = error -> error
@@ -127,9 +129,9 @@ defmodule SymphonyElixir.Linear.Archiver do
 
   defp next_page(_, _, _, _, _, _), do: {:error, :invalid_cursor}
 
-  defp archive_candidates(ids, gql, project, cutoff) do
+  defp archive_candidates(ids, gql, tracker, cutoff) do
     Enum.reduce_while(ids, 0, fn id, count ->
-      case check_and_archive(gql, id, project, cutoff) do
+      case check_and_archive(gql, id, tracker, cutoff) do
         :skip -> {:cont, count}
         :ok when count < 24 -> {:cont, count + 1}
         :ok -> {:halt, count + 1}
@@ -146,14 +148,79 @@ defmodule SymphonyElixir.Linear.Archiver do
     end
   end
 
-  defp check_and_archive(gql, id, project, cutoff) do
+  defp check_and_archive(gql, id, tracker, cutoff) do
     with {:ok, %{"data" => %{"issue" => issue}} = result} <- gql.(@check, %{id: id}),
          true <- no_errors?(result) do
-      if eligible?(issue, id, project, cutoff), do: archive(gql, id), else: :skip
+      case Map.get(tracker, :archive_done_state_id) do
+        nil -> archive_terminal(gql, issue, id, tracker.project_slug, cutoff)
+        state -> archive_done(gql, issue, {id, tracker.project_slug, state}, cutoff, Map.get(tracker, :time_dir))
+      end
     else
       _ -> {:error, :check_failed}
     end
   end
+
+  defp archive_terminal(gql, issue, id, project, cutoff) do
+    if eligible?(issue, id, project, cutoff), do: archive(gql, id), else: :skip
+  end
+
+  # Use the current interval, including manual completions. A previous Done
+  # interval or historical completedAt can never establish uninterrupted time.
+  defp archive_done(
+         gql,
+         %{
+           "id" => id,
+           "identifier" => identifier,
+           "archivedAt" => nil,
+           "project" => %{"slugId" => project},
+           "children" => %{"nodes" => []},
+           "state" => %{"id" => state, "type" => "completed"},
+           "stateHistory" => %{"nodes" => [%{"stateId" => state, "startedAt" => entered, "endedAt" => nil}]}
+         } = issue,
+         {id, project, state},
+         cutoff,
+         dir
+       )
+       when is_binary(identifier) and is_binary(state) and state != "" do
+    with true <- before_cutoff?(entered, cutoff) and before_cutoff?(issue["completedAt"], cutoff),
+         :ok <- preserve_interval(dir, issue, entered),
+         {:ok, %{"data" => %{"issue" => ^issue}} = fresh} <- gql.(@check, %{id: id}),
+         true <- no_errors?(fresh) do
+      archive(gql, id)
+    else
+      {:error, :receipt_unavailable} = error -> error
+      _ -> :skip
+    end
+  end
+
+  defp archive_done(_, _, _, _, _), do: :skip
+
+  defp preserve_interval(dir, issue, entered) when is_binary(dir) and dir != "" do
+    folder = Path.join(Path.expand(dir, Path.dirname(SymphonyElixir.Workflow.workflow_file_path())), "intervals")
+    key = :crypto.hash(:sha256, Jason.encode!([issue["id"], entered])) |> Base.encode16(case: :lower)
+    final = Path.join(folder, key <> ".json")
+    temp = final <> "." <> Base.url_encode64(:crypto.strong_rand_bytes(12), padding: false)
+    record = issue |> Map.take(~w(id identifier createdAt startedAt completedAt state project)) |> Map.put("doneSince", entered)
+    data = Jason.encode!(record)
+
+    try do
+      with :ok <- File.mkdir_p(folder),
+           :ok <- File.write(temp, "", [:exclusive]),
+           :ok <- File.chmod(temp, 0o600),
+           :ok <- File.write(temp, data, [:sync]),
+           result when result in [:ok, {:error, :eexist}] <- File.ln(temp, final),
+           {:ok, %File.Stat{type: :regular}} <- File.lstat(final),
+           {:ok, ^data} <- File.read(final) do
+        :ok
+      else
+        _ -> {:error, :receipt_unavailable}
+      end
+    after
+      File.rm(temp)
+    end
+  end
+
+  defp preserve_interval(_, _, _), do: {:error, :receipt_unavailable}
 
   # Linear's archive mutation cascades to sub-issues. Only mutate leaves.
   defp eligible?(

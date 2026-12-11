@@ -3,6 +3,7 @@ tracker:
   kind: linear
   # Optional, off by default. Archive terminal Linear issue leaves after 72 hours.
   # archive_after_minutes: 4320
+  # archive_done_state_id: "<exact-state-id>"  # Requires agent.work_time_log_dir
   provider:
     project_slug: "symphony-0c79b11b75ea"
   required_labels: []

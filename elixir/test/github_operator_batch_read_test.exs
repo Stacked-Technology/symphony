@@ -117,6 +117,9 @@ defmodule SymphonyElixir.GitHub.OperatorBatchReadTest do
     assert {expected, [@pr, ^head_path, @base_path]} = observation(@config, candidate, docs)
     assert {^expected, [@pr, @base_path]} = observation(settings, candidate, docs)
 
+    assert {^expected, [@pr, @base_path]} = observation(Map.put(@config, :checkout, dir), candidate, docs)
+    assert {^expected, [@pr, ^head_path, @base_path]} = observation(Map.put(@config, :checkout, "relative"), candidate, docs)
+
     moved_base = put_in(docs[@base_path]["commit"]["sha"], @other)
     assert {{:ok, %{current_base: @other}}, [@pr, @base_path]} = observation(settings, candidate, moved_base)
     retargeted = put_in(docs[@pr]["head"]["sha"], @other)

@@ -25,7 +25,7 @@ defmodule SymphonyElixir.GitHub.OperatorBatchRead do
   Settings require `:repository`, `:target`, `:candidate_namespace`,
   `:actor_id` and an absolute `:gh_path`. Optional `:mode` (default squash),
   `:timeout_ms` and trusted `:runner` follow OperatorCli.
-  With a trusted `:changeset_inventory` store, an open PR can use the
+  With a trusted `:changeset_inventory` store or operator `:checkout`, an open PR uses the
   hash-verified local head tree. Merged observations use GitHub for both commits.
   """
   @spec read(term(), term()) :: {:ok, observation()} | :unknown
@@ -168,13 +168,24 @@ defmodule SymphonyElixir.GitHub.OperatorBatchRead do
     mode = Map.get(settings, :mode, :squash)
 
     if repo?(repo) and valid_branch_scope?(namespace, target) and valid_revision?(mode, base, head, tree) do
-      {:ok, %{branch: "#{namespace}/#{head}", actor: actor, mode: mode, api: "/repos/#{repo}", web: "https://github.com/#{repo}", store: Map.get(settings, :changeset_inventory)}}
+      {:ok, %{branch: "#{namespace}/#{head}", actor: actor, mode: mode, api: "/repos/#{repo}", web: "https://github.com/#{repo}", store: local_store(settings)}}
     else
       :unknown
     end
   end
 
   defp scope(_, _), do: :unknown
+
+  defp local_store(%{changeset_inventory: store}), do: store
+
+  defp local_store(%{checkout: path, repository: repository}) when is_binary(path) do
+    case ChangesetStore.open(path, repository) do
+      {:ok, store} -> store
+      _ -> nil
+    end
+  end
+
+  defp local_store(_), do: nil
 
   defp valid_revision?(mode, base, head, tree) do
     base != head and mode in [:merge, :squash] and Enum.all?([base, head, tree], &sha?/1)
