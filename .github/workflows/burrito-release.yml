@@ -39,7 +39,8 @@ jobs:
         uses: jdx/mise-action@5228313ee0372e111a38da051671ca30fc5a96db # v3
         with:
           install: true
-          cache: true
+          # A shared Linux cache may contain an OTP built against a newer glibc.
+          cache: false
           working_directory: elixir
 
       - name: Install Zig
@@ -114,7 +115,7 @@ jobs:
           - target: macos_x86_64
             runner: macos-15-intel
           - target: macos_arm64
-            runner: macos-14
+            runner: macos-15
 
     steps:
       - name: Download release assets
