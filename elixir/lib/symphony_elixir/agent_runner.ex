@@ -136,12 +136,9 @@ defmodule SymphonyElixir.AgentRunner do
       case continue_with_issue?(issue, issue_state_fetcher) do
         {status, _refreshed_issue}
         when status in [:continue, :done] and turn_session.local_work_finished ->
-          Logger.info(
-            "Local work finished for #{issue_context(issue)}; invoking trusted submission"
-          )
+          Logger.info("Local work finished for #{issue_context(issue)}; invoking trusted submission")
 
           :ok
-
 
         {:continue, refreshed_issue} when turn_number < max_turns ->
           Logger.info("Continuing agent run for #{issue_context(refreshed_issue)} after normal turn completion turn=#{turn_number}/#{max_turns}")

@@ -28,8 +28,7 @@ defmodule SymphonyElixir.Codex.DynamicTool do
         [
           %{
             "name" => @completion_tool,
-            "description" =>
-              "Signal that local work is committed and ready for the trusted submission hook. Report downstream checks in your final answer, not as worker blockers.",
+            "description" => "Signal that local work is committed and ready for the trusted submission hook. Report downstream checks in your final answer, not as worker blockers.",
             "inputSchema" => %{
               "type" => "object",
               "properties" => %{},

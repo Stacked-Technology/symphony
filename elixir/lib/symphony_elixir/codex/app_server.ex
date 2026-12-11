@@ -105,8 +105,7 @@ defmodule SymphonyElixir.Codex.AppServer do
 
             %{
               "success" => true,
-              "output" =>
-                "Completion noted. Finish this turn normally; the trusted hook validates and captures the work."
+              "output" => "Completion noted. Finish this turn normally; the trusted hook validates and captures the work."
             }
 
           tool == completion_tool ->
