@@ -92,33 +92,7 @@ defmodule SymphonyElixir.Codex.AppServer do
     on_message = Keyword.get(opts, :on_message, &default_on_message/1)
 
     completion_ref = make_ref()
-    completion_tool = DynamicTool.completion_tool()
-
-    completion_enabled =
-      Enum.any?(dynamic_tool_binding.tool_specs, &(&1["name"] == completion_tool))
-
-    tool_executor =
-      Keyword.get(opts, :tool_executor, fn tool, arguments ->
-        cond do
-          tool == completion_tool && completion_enabled && arguments == %{} ->
-            send(self(), {:local_work_finished, completion_ref})
-
-            %{
-              "success" => true,
-              "output" => "Completion noted. Finish this turn normally; the trusted hook validates and captures the work."
-            }
-
-          tool == completion_tool ->
-            %{"success" => false, "output" => "Completion tool unavailable or invalid arguments."}
-
-          tool == SymphonyElixir.OperatorBlockers.tool_name() &&
-              is_function(opts[:report_blocker], 1) ->
-            report_operator_blocker(arguments, opts[:report_blocker])
-
-          true ->
-            DynamicTool.execute(tool, arguments, dynamic_tool_binding, issue: issue)
-        end
-      end)
+    tool_executor = turn_tool_executor(dynamic_tool_binding, issue, completion_ref, opts)
 
     agent = Config.settings!().agent
     timing = WorkTime.start(agent.work_time_log_dir, agent.work_time_include_issue_details)
@@ -771,6 +745,35 @@ defmodule SymphonyElixir.Codex.AppServer do
          _auto_approve_requests
        ) do
     :unhandled
+  end
+
+  defp turn_tool_executor(dynamic_tool_binding, issue, completion_ref, opts) do
+    completion_tool = DynamicTool.completion_tool()
+
+    completion_enabled =
+      Enum.any?(dynamic_tool_binding.tool_specs, &(&1["name"] == completion_tool))
+
+    Keyword.get(opts, :tool_executor, fn tool, arguments ->
+      cond do
+        tool == completion_tool && completion_enabled && arguments == %{} ->
+          send(self(), {:local_work_finished, completion_ref})
+
+          %{
+            "success" => true,
+            "output" => "Completion noted. Finish this turn normally; the trusted hook validates and captures the work."
+          }
+
+        tool == completion_tool ->
+          %{"success" => false, "output" => "Completion tool unavailable or invalid arguments."}
+
+        tool == SymphonyElixir.OperatorBlockers.tool_name() &&
+            is_function(opts[:report_blocker], 1) ->
+          report_operator_blocker(arguments, opts[:report_blocker])
+
+        true ->
+          DynamicTool.execute(tool, arguments, dynamic_tool_binding, issue: issue)
+      end
+    end)
   end
 
   defp consume_local_completion(ref, found?) do

@@ -505,8 +505,10 @@ blocking a worker whose assigned local work is ready.
 
 The scheduler logs dispatch status changes once per transition and includes
 the latest status in its polling snapshot. It distinguishes no eligible work,
-operator holds, retries waiting, and eligible work that did not start after
-the existing revalidation. No extra tracker requests are made for this status.
+operator holds, retries waiting, eligible work that did not start after
+the existing revalidation, tracker errors, and lack of worker capacity. A failed
+poll never leaves the previous idle state visible. No extra tracker requests
+are made for this status.
 
 ### Durable operator blockers
 

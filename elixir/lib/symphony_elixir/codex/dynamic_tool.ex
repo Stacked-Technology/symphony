@@ -12,12 +12,11 @@ defmodule SymphonyElixir.Codex.DynamicTool do
 
   @completion_tool "symphony_finish_work"
 
+  @spec completion_tool() :: String.t()
   def completion_tool, do: @completion_tool
 
   @spec bind(boolean()) :: map()
-  def bind(enable_completion \\ false)
-
-  def bind(enable_completion) do
+  def bind(enable_completion \\ false) do
     binding = Tracker.bind_agent_tools()
 
     blocker =

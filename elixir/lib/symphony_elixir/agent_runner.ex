@@ -4,7 +4,7 @@ defmodule SymphonyElixir.AgentRunner do
   """
 
   require Logger
-  alias SymphonyElixir.Codex.{AppServer, IssueProfile}
+  alias SymphonyElixir.Codex.{AppServer, DynamicTool, IssueProfile}
   alias SymphonyElixir.{Config, PromptBuilder, Tracker, Workspace}
   alias SymphonyElixir.Tracker.Issue
 
@@ -113,7 +113,7 @@ defmodule SymphonyElixir.AgentRunner do
 
   defp do_run_codex_turns(app_session, workspace, issue, codex_update_recipient, opts, issue_state_fetcher, turn_number, max_turns) do
     prompt = build_turn_prompt(issue, opts, turn_number, max_turns)
-    completion_tool = SymphonyElixir.Codex.DynamicTool.completion_tool()
+    completion_tool = DynamicTool.completion_tool()
 
     prompt =
       if Enum.any?(app_session.dynamic_tool_binding.tool_specs, &(&1["name"] == completion_tool)) do
