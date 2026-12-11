@@ -35,6 +35,7 @@ defmodule SymphonyElixir.Orchestrator do
       :tick_timer_ref,
       :tick_token,
       :blocker_store,
+      :dispatch_status,
       task_supervisor: SymphonyElixir.TaskSupervisor,
       running: %{},
       completed: MapSet.new(),
@@ -826,15 +827,47 @@ defmodule SymphonyElixir.Orchestrator do
     active_states = active_state_set()
     terminal_states = terminal_state_set()
 
-    issues
-    |> sort_issues_for_dispatch(Config.settings!())
-    |> Enum.reduce(state, fn issue, state_acc ->
-      if should_dispatch_issue?(issue, state_acc, active_states, terminal_states) do
-        dispatch_issue(state_acc, issue)
-      else
-        state_acc
+    {updated, attempted?} =
+      issues
+      |> sort_issues_for_dispatch(Config.settings!())
+      |> Enum.reduce({state, false}, fn issue, {state_acc, attempted?} ->
+        if should_dispatch_issue?(issue, state_acc, active_states, terminal_states) do
+          {dispatch_issue(state_acc, issue), true}
+        else
+          {state_acc, attempted?}
+        end
+      end)
+
+    record_dispatch_status(
+      updated,
+      attempted?,
+      map_size(updated.running) > map_size(state.running)
+    )
+  end
+
+  @doc false
+  def record_dispatch_status_for_test(state, attempted?, started?),
+    do: record_dispatch_status(state, attempted?, started?)
+
+  defp record_dispatch_status(state, attempted?, started?) do
+    next =
+      cond do
+        started? or available_slots(state) <= 0 -> :working
+        attempted? -> :eligible_not_dispatched
+        map_size(state.blocked) > 0 -> :operator_hold
+        map_size(state.retry_attempts) > 0 -> :retry_wait
+        true -> :no_eligible_work
       end
-    end)
+
+    if state.dispatch_status != next and next != :working do
+      message =
+        "Worker dispatch status: #{next} running=#{map_size(state.running)} " <>
+          "held=#{map_size(state.blocked)} retrying=#{map_size(state.retry_attempts)}"
+
+      if next == :eligible_not_dispatched, do: Logger.warning(message), else: Logger.info(message)
+    end
+
+    %{state | dispatch_status: next}
   end
 
   defp sort_issues_for_dispatch(issues, settings) when is_list(issues) do
@@ -1554,6 +1587,7 @@ defmodule SymphonyElixir.Orchestrator do
        rate_limits: Map.get(state, :codex_rate_limits),
        polling: %{
          checking?: state.poll_check_in_progress == true,
+         dispatch_status: state.dispatch_status,
          next_poll_in_ms: next_poll_in_ms(state.next_poll_due_at_ms, now_ms),
          poll_interval_ms: state.poll_interval_ms
        }

@@ -493,6 +493,21 @@ before starting workers. Without it, the configured tracker key is used,
 so it must already have write access. Archive writes use Linear's official
 GraphQL endpoint and do not run against custom endpoints.
 
+### Local completion and dispatch status
+
+For native local workers in `local_first` mode, call `symphony_finish_work`
+when the local change is committed and ready for the trusted submission hook.
+Then finish the turn normally. The signal does not merge, deploy, mark a tracker
+issue done, or bypass the configured hook. A failed turn or a recorded blocker
+still prevents submission. Without a completion signal, the usual multi-turn
+policy applies. Report downstream checks in the completion summary rather than
+blocking a worker whose assigned local work is ready.
+
+The scheduler logs dispatch status changes once per transition and includes
+the latest status in its polling snapshot. It distinguishes no eligible work,
+operator holds, retries waiting, and eligible work that did not start after
+the existing revalidation. No extra tracker requests are made for this status.
+
 ### Durable operator blockers
 
 To opt in, create a private host-local directory (mode `0700`) outside

@@ -1,6 +1,39 @@
 defmodule SymphonyElixir.OrchestratorStatusTest do
   use SymphonyElixir.TestSupport
 
+  test "idle visibility distinguishes holds and refuses to repeat unchanged reports" do
+    import ExUnit.CaptureLog
+
+    state = %Orchestrator.State{max_concurrent_agents: 4}
+
+    log =
+      capture_log(fn ->
+        empty = Orchestrator.record_dispatch_status_for_test(state, false, false)
+        assert empty.dispatch_status == :no_eligible_work
+        assert empty == Orchestrator.record_dispatch_status_for_test(empty, false, false)
+
+        hold =
+          Orchestrator.record_dispatch_status_for_test(
+            %{empty | blocked: %{"fixture" => %{}}},
+            false,
+            false
+          )
+
+        assert hold.dispatch_status == :operator_hold
+
+        runnable = Orchestrator.record_dispatch_status_for_test(hold, true, false)
+        assert runnable.dispatch_status == :eligible_not_dispatched
+        assert runnable == Orchestrator.record_dispatch_status_for_test(runnable, true, false)
+
+        assert Orchestrator.record_dispatch_status_for_test(runnable, true, true).dispatch_status ==
+                 :working
+      end)
+
+    for reason <- ~w(no_eligible_work operator_hold eligible_not_dispatched) do
+      assert length(Regex.scan(~r/Worker dispatch status: #{reason}/, log)) == 1
+    end
+  end
+
   test "snapshot returns :timeout when snapshot server is unresponsive" do
     server_name = Module.concat(__MODULE__, :UnresponsiveSnapshotServer)
     parent = self()
