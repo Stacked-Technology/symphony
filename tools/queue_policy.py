@@ -4,6 +4,7 @@ No credentials, subprocesses or network. Callers recheck live sources before
 writes, keep mutable observations out of the journal and serialize each poll.
 """
 
+from collections import Counter
 from copy import deepcopy
 import hashlib
 import json
@@ -24,36 +25,129 @@ def rank(item):
     return priority, not fast, item.get("created") or "~", item["id"]
 
 
-def schedule(items, capacity, occupied):
-    """Pick only independent work. Occupied includes surviving external leases.
+def implementation_count(slots, *, pinned):
+    """Narrow an adapter's claim, process, lease and fresh edit evidence.
 
-    Items must be classified by an operator, including explicit review of
-    unstructured constraints. An unclassified card is never promoted.
+    Count only unambiguous work on the pinned runtime. A second observation
+    invalidates both rows, even if only one row has evidence of activity.
     """
-    used = set(occupied)
-    groups = {i["group"] for i in items if i["id"] in used and i.get("group")}
+    def aliases(row):
+        return {key.strip() for key in (row.get("issue"), row.get("task"))
+                if isinstance(key, str) and key.strip()}
+
+    issues = Counter(key for row in slots for key in aliases(row))
+    workers = Counter(row["worker_pid"] for row in slots if _positive(row.get("worker_pid")))
+    count = 0
+    for row in slots:
+        key, pid = row.get("issue"), row.get("worker_pid")
+        row["active_implementation"] = (
+            pinned is True and row.get("active_implementation") is True
+            and isinstance(key, str) and aliases(row) == {key} and issues[key] == 1
+            and _positive(pid) and workers[pid] == 1
+        )
+        count += row["active_implementation"]
+    return count
+
+
+def wait_details(*sources, excluded=()):
+    """Preserve ordered, distinct operator reasons without inflating totals."""
+    skip, details = set(excluded), {}
+    for source in sources:
+        for key, reason in source.items():
+            if key not in skip and reason and reason not in details.setdefault(key, []):
+                details[key].append(reason)
+    return details
+
+
+def _reservations(item):
+    # A named scope and individual path/resource tokens are separate domains.
+    tokens = {("resource", value.casefold()) for value in item.get("resources", ())}
+    if item.get("group"):
+        tokens.add(("group", item["group"]))
+    return tokens
+
+
+def schedule(items, capacity, occupied, *, retrying=()):
+    """Select against leases, retry reservations and higher-ranked picks.
+
+    Supply direct resource tokens per item. An unselected bridge must not
+    connect unrelated candidates. A retry owns its scope but no worker slot.
+    """
+    used, deferred = set(occupied), set(retrying)
+    reserved = set()
+    for item in items:
+        if item["id"] in used or item["id"] in deferred or item.get("reserve_scope") is True:
+            reserved.update(_reservations(item))
     available = max(0, capacity - len(used))
     starts, promote, waiting = [], [], {}
     for item in sorted(items, key=lambda row: (row["state"] == "backlog", rank(row))):
-        key, state, group = item["id"], item["state"], item.get("group")
+        key, state = item["id"], item["state"]
         if key in used:
             continue
-        if item.get("hold"):
+        if key in deferred:
+            waiting[key] = "retry backoff"
+        elif item.get("hold"):
             waiting[key] = item["hold"]
-        elif not group or item.get("actionable") is not True or state not in ("backlog", "todo", "resume"):
+        elif item.get("reserve_scope") is True:
+            waiting[key] = "reserved scope"
+        elif not item.get("group") or item.get("actionable") is not True or state not in ("backlog", "todo", "resume"):
             waiting[key] = "unclassified"
         elif item.get("dependencies_clear") is not True:
             waiting[key] = "dependency"
-        elif group in groups:
+        elif not reserved.isdisjoint(_reservations(item)):
             waiting[key] = "overlap"
         elif not available:
             waiting[key] = "capacity"
         else:
             (promote if state == "backlog" else starts).append(key)
-            groups.add(group)
+            reserved.update(_reservations(item))
             used.add(key)
             available -= 1
     return {"start": starts, "promote": promote, "waiting": waiting, "idle": available}
+
+
+def readback_delay(binding, previous, now):
+    """Pace a failing read per revision. This receipt never permits a write."""
+    previous = previous or {}
+    failures = previous["failures"] if previous.get("binding") == binding else 0
+    delays = (30, 90, 300)
+    index = min(failures, len(delays) - 1)
+    return {"binding": binding, "failures": index + 1, "until": now + delays[index]}
+
+
+def prepare_dispatch(items, capacity, occupied, *, retrying=(), readback, promote=None):
+    """Replan only proven skips. Invoke each adapter at most once per issue.
+
+    True confirms a read or promotion. False proves no write and frees the
+    reservation. None is uncertain or out of budget. Reserve that place for
+    this poll and reconcile the durable intent before retrying a write.
+    """
+    rows = {item["id"]: item.copy() for item in items}
+    if len(rows) != len(items):
+        raise ValueError("duplicate issue")
+    occupied, retrying = set(occupied), set(retrying)
+    checked = {}
+    while True:
+        plan = schedule(list(rows.values()), capacity, occupied, retrying=retrying)
+        for key in plan["start"] + plan["promote"]:
+            if key in checked:
+                continue
+            backlog = rows[key]["state"] == "backlog"
+            check = promote if backlog else readback
+            result = check(key) if check else None
+            checked[key] = result
+            if result is False:
+                rows[key]["hold"] = "backlog precondition changed" if backlog else "dispatch precondition changed"
+                break
+        else:
+            pending = {}
+            for action in ("start", "promote"):
+                for key in plan[action]:
+                    if checked[key] is not True:
+                        pending[key] = action
+                plan[action] = [key for key in plan[action] if checked[key] is True]
+            plan["pending"] = pending
+            return plan
 
 
 def independent_batches(entries, limit):

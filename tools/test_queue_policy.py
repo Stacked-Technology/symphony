@@ -30,6 +30,93 @@ class QueueTest(unittest.TestCase):
         self.assertEqual(policy.schedule(work, 2, ["live", "stale"])["promote"], [])
         self.assertEqual(policy.schedule(work[:5], 4, ["live"])["idle"], 2)
 
+    def test_retry_protects_scope_without_spending_implementation_capacity(self):
+        work = [row("pause", priority=1, resources=["Client/State"]), row("same", group="pause"),
+                row("near", resources=["client/state"]), row("fill", "backlog"), row("later", "backlog")]
+        work += [row(key, priority=2) for key in "abcd"]
+        plan = policy.schedule(work, 4, [], retrying=["pause"])
+        self.assertEqual(plan["start"], list("abcd"))
+        self.assertEqual(plan["promote"], [])
+        self.assertEqual(plan["waiting"]["pause"], "retry backoff")
+        for name in ("near", "same"):
+            self.assertEqual(plan["waiting"][name], "overlap")
+        self.assertEqual(policy.schedule(work, 1, [])["start"], ["pause"])
+        busy = policy.schedule(work, 4, ["pause", "a"], retrying=["pause", "b"])
+        self.assertEqual(busy["start"], ["c", "d"])
+        self.assertNotIn("pause", busy["waiting"])
+        self.assertEqual(policy.schedule(work[:-1], 4, [], retrying=["pause"])["promote"], ["fill"])
+
+    def test_an_unselected_bridge_cannot_combine_independent_scopes(self):
+        for state in ("todo", "backlog"):
+            work = [row(key, state, resources=["file/" + key], priority=2) for key in "abcd"]
+            bridge = row("bridge", "backlog", resources=["file/" + key for key in "abcd"], priority=1)
+            action = "start" if state == "todo" else "promote"
+            for hold in (dict(dependencies_clear=False), dict(hold="approval")):
+                plan = policy.schedule(work + [dict(bridge, **hold)], 4, [])
+                self.assertEqual(plan[action], list("abcd"))
+            self.assertEqual(policy.schedule(work + [bridge], 4, ["bridge"])[action], [])
+            plan = policy.schedule(work + [bridge], 4, [])
+            self.assertEqual(plan[action], list("abcd") if state == "todo" else ["bridge"])
+
+    def test_submitted_scope_reserves_only_conflicting_work(self):
+        queued = [row("held", hold="submitted", reserve_scope=True, resources=["file"]),
+                  row("same", resources=["FILE"]), row("reserved", reserve_scope=True),
+                  row("free"), row("fill", "backlog")]
+        plan = policy.schedule(queued, 2, [])
+        self.assertEqual(plan["start"], ["free"])
+        self.assertEqual(plan["promote"], ["fill"])
+        self.assertEqual(plan["waiting"], {"held": "submitted", "same": "overlap", "reserved": "reserved scope"})
+
+    def test_preflight_skips_are_replaced_once_and_unknown_writes_reserved(self):
+        items = [row(key) for key in "ab"] + [row(key, "backlog") for key in "cdefghi"]
+        calls = []
+        def check(key):
+            calls.append(key)
+            return dict(a=False, c=None, d=False, f=False).get(key, True)
+        plan = policy.prepare_dispatch(items, 4, [], readback=check, promote=check)
+        self.assertEqual(calls, list("abcdefg"))
+        self.assertEqual(plan["start"], ["b"])
+        self.assertEqual(plan["promote"], ["e", "g"])
+        self.assertEqual(plan["pending"], {"c": "promote"})
+        self.assertEqual(plan["idle"], 0)
+        self.assertTrue(all("hold" not in item for item in items))
+        with self.assertRaises(ValueError):
+            policy.prepare_dispatch(items + items, 4, [], readback=check, promote=check)
+        self.assertEqual(calls, list("abcdefg"))
+
+    def test_missing_readback_preserves_todo_precedence_and_caps_backoff(self):
+        items = [row(key) for key in "abcd"] + [row("fill", "backlog")]
+        plan = policy.prepare_dispatch(items, 4, [], readback=lambda k: True if k != "a" else None,
+                                       promote=lambda _: self.fail("unnecessary promotion"))
+        self.assertEqual(plan["start"], list("bcd"))
+        self.assertEqual(plan["pending"], {"a": "start"})
+        receipt = None
+        for wait in (30, 90, 300, 300):
+            receipt = policy.readback_delay("one", receipt, 100)
+            self.assertEqual(receipt["until"], 100 + wait)
+        self.assertEqual(policy.readback_delay("two", receipt, 100)["until"], 130)
+
+    def test_counts_require_current_unique_issue_process_and_runtime(self):
+        worker = dict(issue="a", worker_pid=11, active_implementation=True)
+        for conflict in (dict(issue="b"), dict(worker_pid=12), dict(issue=None, task="a", worker_pid=None)):
+            slots = [worker.copy(), dict(worker, **conflict, active_implementation=False)]
+            self.assertEqual(policy.implementation_count(slots, pinned=True), 0)
+            self.assertFalse(any(row["active_implementation"] for row in slots))
+        for alias in ("b", " "):
+            slots = [worker.copy(), dict(worker, issue=alias, task="a", worker_pid=12)]
+            self.assertEqual(policy.implementation_count(slots, pinned=True), 0)
+        self.assertEqual(policy.implementation_count([dict(worker, task="a")], pinned=True), 1)
+        for invalid in (dict(worker_pid=True), dict(worker_pid=0), dict(worker_pid="11"),
+                        dict(issue=" "), dict(issue=None), dict(active_implementation=1)):
+            self.assertEqual(policy.implementation_count([dict(worker, **invalid)], pinned=True), 0)
+        self.assertEqual(policy.implementation_count([worker.copy()], pinned=1), 0)
+        slots = [dict(worker, issue=name, worker_pid=i) for i, name in enumerate("abcd", 1)]
+        self.assertEqual(policy.implementation_count(slots, pinned=True), 4)
+
+    def test_idle_reasons_are_distinct_and_exclude_dispatches(self):
+        self.assertEqual(policy.wait_details({"x": "dependency", "y": "retry"}, {"x": "scope", "z": ""},
+                                             {"x": "dependency"}, excluded=["y"]), {"x": ["dependency", "scope"]})
+
     def test_failed_batches_stay_out_of_other_plans(self):
         def entry(key, path, **attrs):
             return dict(id=key, paths=[path], dependencies=[], priority=1, **attrs)
