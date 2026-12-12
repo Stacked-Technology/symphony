@@ -20,6 +20,9 @@ defmodule SymphonyElixir.OrchestratorStatusTest do
           )
 
         assert hold.dispatch_status == :operator_hold
+        assert {:reply, %{slots: slots}, _} = Orchestrator.handle_call(:snapshot, self(), hold)
+        assert slots != []
+        assert Enum.all?(slots, &match?(%{phase: :idle, reason: :operator_hold, hold_scope: :issue}, &1))
 
         runnable = Orchestrator.record_dispatch_status_for_test(hold, true, false)
         assert runnable.dispatch_status == :eligible_not_dispatched
@@ -28,6 +31,8 @@ defmodule SymphonyElixir.OrchestratorStatusTest do
         assert Orchestrator.record_dispatch_status_for_test(runnable, true, true).dispatch_status ==
                  :working
       end)
+
+    assert log =~ "held=1 retrying=0 hold_scope=issue"
 
     for reason <- ~w(no_eligible_work operator_hold eligible_not_dispatched) do
       assert length(Regex.scan(~r/Worker dispatch status: #{reason}/, log)) == 1

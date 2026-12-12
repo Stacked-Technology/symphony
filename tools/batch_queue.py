@@ -125,6 +125,23 @@ def _prepare(directory, binding, plan, now, prepare):
     return receipt
 
 
+def reserve_unavailable(items, *, base, authorized, paths):
+    """Isolate unavailable inputs only with exact trusted, retained evidence.
+
+    A missing bundle gives no publication authority. Use the original approval
+    and retained store to re-prove its identity and entire conflict footprint.
+    Return reservations for advance, never publishable plans.
+    """
+    reserved = []
+    for item in items:
+        _footprint([item])
+        _require(_oid(base) and item["base"] == base and _oid(item["tree"]))
+        _require(authorized(item) is True)
+        _require(sorted(paths(base, item["commit"])) == sorted(item["paths"]))
+        reserved.append([dict(item, hold="bundle unavailable")])
+    return reserved
+
+
 def advance(directory, *, repository, target, base, validator, plans, reserved, now,
             prepare, current_base, parallelism=4):
     """Return the first prepared plan in trusted priority order and per-item diagnostics.
@@ -177,12 +194,14 @@ def advance(directory, *, repository, target, base, validator, plans, reserved, 
         return report
 
 
-def rotate_published(record, waiting, *, prepared, observe, move):
+def rotate_published(record, waiting, *, prepared, observe, move, can_resume=None):
     """Perform at most one authorized journal move per serialized poll.
 
     A parked PR is already reserved, so it never appears in fresh preparation.
     Observe only to choose a move. The adapter must recheck the exact PR and
-    admission under its lease when calling move_published.
+    admission under its lease when calling move_published. If local authority
+    can lapse independently of review, supply can_resume and repeat that
+    check under the lease. Repair and stale recovery keep their own gates.
     """
     active = record["status"] == "published"
     if active:
@@ -196,6 +215,8 @@ def rotate_published(record, waiting, *, prepared, observe, move):
             try:
                 action = observe(target, parked=True)
                 if action not in ("resume", "stale", "repair"):
+                    continue
+                if action == "resume" and can_resume is not None and can_resume(target) is not True:
                     continue
                 if active:
                     # Park first. On the next poll, inspect the waiting PRs

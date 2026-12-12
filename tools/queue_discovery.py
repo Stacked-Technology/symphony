@@ -10,6 +10,59 @@ import re
 import unicodedata
 
 
+def complete_connections(issue, fields, read_next, *, max_reads=4):
+    """Finish bounded GraphQL connections on a single issue revision.
+
+    The adapter supplies a trusted read_next(field, cursor) returning the same
+    issue projection. Reject drift, malformed pages, and repeated node IDs.
+    The caller must isolate a failed issue and recheck it before dispatch.
+    """
+    fields = tuple(fields)
+    if type(max_reads) is not int or max_reads < 0 or not fields or len(set(fields)) != len(fields):
+        raise ValueError("invalid connection request")
+
+    def identity(node):
+        if not isinstance(node, dict):
+            raise ValueError("missing issue")
+        return {key: value for key, value in node.items() if key not in fields}
+
+    original = identity(issue)
+    if not all(isinstance(original.get(k), str) and original[k].strip() for k in ("id", "updatedAt")):
+        raise ValueError("missing issue identity")
+    binding = json.dumps(original, sort_keys=True)
+    result = dict(issue)
+    for field in fields:
+        nodes, cursors, seen = [], set(), set()
+        page = issue[field]
+        while True:
+            if not isinstance(page, dict) or not isinstance(page.get("pageInfo"), dict):
+                raise ValueError("invalid connection")
+            more = page["pageInfo"].get("hasNextPage")
+            if type(more) is not bool or not isinstance(page.get("nodes"), list):
+                raise ValueError("invalid connection")
+            if not page["nodes"] and (more or cursors):
+                raise ValueError("empty partial page")
+            for node in page["nodes"]:
+                uid = node.get("id") if isinstance(node, dict) else None
+                if not isinstance(uid, str) or not uid.strip() or uid in seen:
+                    raise ValueError("invalid or duplicate node")
+                seen.add(uid)
+                nodes.append(node)
+            if not more:
+                break
+            cursor = page["pageInfo"].get("endCursor")
+            if not isinstance(cursor, str) or not cursor.strip() or cursor in cursors or max_reads <= 0:
+                raise ValueError("incomplete connection")
+            cursors.add(cursor)
+            max_reads -= 1
+            current = read_next(field, cursor)
+            if json.dumps(identity(current), sort_keys=True) != binding:
+                raise ValueError("issue changed during read")
+            page = current[field]
+        result[field] = dict(nodes=nodes, pageInfo={"hasNextPage": False})
+    return result
+
+
 def fingerprint(item):
     """Bind the work, not the coordinator's own state transitions."""
     scope = {k: item[k] for k in ("repository", "team", "project", "id", "identifier",

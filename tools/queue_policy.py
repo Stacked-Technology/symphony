@@ -80,6 +80,9 @@ def schedule(items, capacity, occupied, *, retrying=()):
             reserved.update(_reservations(item))
     available = max(0, capacity - len(used))
     starts, promote, waiting = [], [], {}
+    # Honor a higher-ranked Todo's direct conflicts while its coordinator
+    # snapshot catches up. It limits promotions, never independent starts.
+    unseen = 0
     for item in sorted(items, key=lambda row: (row["state"] == "backlog", rank(row))):
         key, state = item["id"], item["state"]
         if key in used:
@@ -96,7 +99,12 @@ def schedule(items, capacity, occupied, *, retrying=()):
             waiting[key] = "dependency"
         elif not reserved.isdisjoint(_reservations(item)):
             waiting[key] = "overlap"
-        elif not available:
+        elif item.get("awaiting_snapshot"):
+            waiting[key] = "waiting for coordinator readback"
+            if state == "todo" and available:
+                reserved.update(_reservations(item))
+                unseen += 1
+        elif not available or state == "backlog" and available <= unseen:
             waiting[key] = "capacity"
         else:
             (promote if state == "backlog" else starts).append(key)

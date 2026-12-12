@@ -31,9 +31,9 @@ If a claimed issue moves to a terminal state (`Done`, `Closed`, `Cancelled`, or 
 Symphony stops the active agent for that issue and cleans up matching workspaces.
 
 If Codex reports that operator input, approval, or MCP elicitation is required, Symphony keeps the
-issue claimed and exposes it as blocked in the runtime state, JSON API, and dashboard. Blocked
-entries are in memory only; restarting the orchestrator clears that blocked map, so any still-active
-tracker issue can become a dispatch candidate again after restart.
+issue claimed and exposes it as blocked in the runtime state, JSON API, and dashboard. By default
+these entries live in memory and clear on restart. With a configured blocker store, the scheduler
+reloads unresolved issue records on restart.
 
 ## How to use it
 
@@ -516,6 +516,13 @@ operator holds, retries waiting, eligible work that did not start after
 the existing revalidation, tracker errors, and lack of worker capacity. A failed
 poll never leaves the previous idle state visible. No extra tracker requests
 are made for this status.
+
+When a poll reports `operator_hold`, the scheduler already tried to select
+work. No new start was attempted and at least one issue needs operator
+action. Idle slots include `hold_scope: issue` and the transition log includes
+`hold_scope=issue`. Inspect `blocked` for the affected issues. An unrelated
+candidate can still start on the next poll. Release approvals and retry
+timers have their own checks.
 
 ### Durable operator blockers
 

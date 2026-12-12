@@ -1,6 +1,6 @@
 import unittest
 
-from queue_discovery import classify, dispatch_scopes, fingerprint, overlap_groups
+from queue_discovery import classify, complete_connections, dispatch_scopes, fingerprint, overlap_groups
 from queue_policy import schedule
 
 
@@ -21,6 +21,49 @@ def approved(row):
     return {**{k: row[k] for k in ("id", "identifier", "revision")}, "approved": True,
             "fingerprint": fingerprint(row), "paths": ["src/render.py"],
             "criteria": {"date": "Format the full date in compact mode."}}
+
+
+def page(key, after=None):
+    return dict(nodes=[dict(id=key)], pageInfo=dict(hasNextPage=after is not None, endCursor=after))
+
+
+class ConnectionTests(unittest.TestCase):
+    def setUp(self):
+        self.fields = ("dependencies", "labels")
+        self.item = dict(id="one", updatedAt="v1", state={"name": "Todo"},
+                         dependencies=page("a", "next"), labels=page("c", "next"))
+
+    def test_only_missing_connections_are_read_and_each_cursor_is_local(self):
+        calls = []
+        def more(field, cursor):
+            calls.append((field, cursor))
+            node = dict(self.item)
+            node[field] = page("b" if field == "dependencies" else "d")
+            return node
+        merged = complete_connections(self.item, self.fields, more)
+        self.assertEqual(calls, [("dependencies", "next"), ("labels", "next")])
+        self.assertEqual([n["id"] for n in merged["labels"]["nodes"]], ["c", "d"])
+        self.assertEqual([n["id"] for n in merged["dependencies"]["nodes"]], ["a", "b"])
+        self.assertEqual(self.item["dependencies"], page("a", "next"))
+        self.assertEqual(complete_connections(merged, self.fields, self.fail), merged)
+
+    def test_changed_or_malformed_page_never_authorizes_a_partial_issue(self):
+        for change in (dict(id="other"), dict(updatedAt="v2"), dict(state={"name": "Done"}),
+                       dict(dependencies=page("a")), dict(dependencies=page("b", "next")),
+                       dict(dependencies=page("b", "")), dict(dependencies=page("")),
+                       dict(dependencies=dict(nodes=[], pageInfo=dict(hasNextPage=False))),
+                       dict(dependencies=dict(nodes=[dict(id="b")], pageInfo=dict(hasNextPage=0)))):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                complete_connections(self.item, self.fields, lambda *_: dict(self.item, **change))
+
+    def test_exhausted_budget_does_not_spend_another_read_or_return_incomplete_data(self):
+        calls = []
+        def more(field, cursor):
+            calls.append((field, cursor))
+            return dict(self.item, dependencies=page("b"))
+        with self.assertRaises(ValueError):
+            complete_connections(self.item, self.fields, more, max_reads=1)
+        self.assertEqual(calls, [("dependencies", "next")])
 
 
 class DiscoveryTests(unittest.TestCase):

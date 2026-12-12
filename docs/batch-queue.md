@@ -13,6 +13,15 @@ base reader. Use an owner-only directory outside all worker checkouts.
    `resources` for shared state such as a schema or a single test environment.
    Include pending work in `reserved` and preserve an explicit `hold` on any
    other blocked plan. Review exact Git paths, including both sides of renames.
+   If an imported bundle disappears, use `reserve_unavailable` only when the
+   trusted store still has the exact intake ref, commit and tree for the
+   current base. Supply those verified entries and their shared resources.
+   The `authorized(item)` callback must confirm the current owner, scope,
+   approval and retained identity. The `paths(base, commit)` callback must
+   recover every changed path independently. Append the returned groups to
+   `reserved` and record the affected issue, revision and hold reason.
+   Missing or conflicting proof and store failures stop inventory selection.
+   The returned groups grant no permission to publish a missing input.
 2. The adapter can prepare disjoint plans concurrently. Each callback receives
    the base and one plan. Verify the merge tree, review scope and run eligible
    checks locally. Return the exact `base`, ordered `changesets` and `tree`.
@@ -23,13 +32,19 @@ base reader. Use an owner-only directory outside all worker checkouts.
    held. The first successful independent plan in priority order can advance.
    A result contains per-plan states and at most one selection. The persistent
    cache key includes repository, target, base, contents, scope and validator.
-   Change the validator version when check inputs change.
+   Change the validator version when check inputs change. Read the branch
+   once on an empty poll with a local base. Recheck it after a fetch, after
+   preparing work and before claiming a candidate.
 4. Call `rotate_published` in the serialized progress poll with the current
    journal, waiting journals in order and a `prepared` flag for new work.
    Supply `observe(record, parked=...)` and `move(record, park=..., action=...)`.
    Return `review` for the active PR only after verifying settled CI and an
    outstanding review. A waiting PR can return `resume`, `stale` or `repair`
    to request the corresponding recovery path. Keep ambiguous states held.
+   If local authorization can change, pass `can_resume(record)` to verify
+   the exact current scope before a cleared review can displace the active
+   PR. Repeat that check under the admission lease before restoring it.
+   A revoked PR stays parked while an authorized PR can advance.
    If every PR still needs review and no work is prepared, journals stay put.
    Each poll can move one journal. A later poll must observe the waiting PRs
    again before restoring one to the empty active journal.
