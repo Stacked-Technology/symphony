@@ -86,6 +86,19 @@ excluded change needs an owner decision.
    parent and pass normal intake, review, CI and protected admission.
    Never count repair dispatch as acceptance or release evidence.
 
+If a dependency reopens, call `repair_scope` with the current approved
+scope, original failure, submission, claim and configured active state.
+Persist its digest and pass it back as `previous` on subsequent polls.
+While pending, retain the existing retry count and wait for fresh local
+discovery without starting a worker or retrying CI. Keep an unavailable
+snapshot on hold. A different scope, claim, failure or submission, or
+any other hold requires reconciliation. When the dependency clears,
+repeat diagnosis and all authorization checks. Check the binding again
+inside the lease before handing off the request. Reserve the `scope/`
+prefix for temporary group names from `overlap_groups`. A change of
+group leader alone leaves the binding intact. Always check live overlap
+independently of this digest.
+
 ## Before a pull request exists
 
 For a submitted change that cannot refresh onto the current target, call
@@ -135,9 +148,20 @@ acceptance criteria. Keep the original review private. Never derive it
 from a worker report, PR title, untrusted comment or a successful check.
 
 Pass a trusted Git reader that preserves NUL separators and raises on
-failure. Every requested file must occur in the submitted diff and in
-the operator's path allowlist. Recheck that the issue is still eligible,
-the source is unmerged and no admission or worker owns it. Persist the
+failure. All requested paths must be on the operator's allowlist. By
+default every requested path must also appear in the submitted diff.
+
+When a focused regression is missing, the adapter may pass an independent
+set of approved test paths as `approved_test_paths`. Authenticate the
+specific source and test pairing against the original scope first. Require
+a finding on a changed source line, a concrete test criterion, exactly
+`paths=[source, test]` and `companion_test=test`. The entire diff must be
+in scope and contain none of the approved tests. Never construct the test
+inventory from the finding. A missing regression still blocks acceptance.
+Review the corrected submission again, including its test results.
+
+Recheck that the issue is still eligible, the path permissions still
+match, the source is unmerged and no admission or worker owns it. Persist the
 request with `act_once` and supply an independent, current read of the
 authenticated record as `current_review` to `submission_hold` and
 `claim_repair`. Withdrawal, changed evidence or a conflicting owner
