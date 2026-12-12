@@ -77,17 +77,20 @@ defmodule SymphonyElixir.LinearArchiverTest do
     assert %{state: :redacted, message: :sweep} = Archiver.format_status(%{state: "secret", message: :sweep})
   end
 
-  test "runtime sweep reads hot workflow settings and uses the real client transport" do
+  @tag :tmp_dir
+  test "runtime sweep reads hot workflow settings and uses the real client transport", %{tmp_dir: dir} do
+    File.chmod!(dir, 0o700)
     path = Workflow.workflow_file_path()
-    File.write!(path, File.read!(path) |> String.replace("tracker:", "tracker:\n  archive_after_minutes: 4320", global: false))
+    write_workflow_file!(path, work_time_log_dir: dir)
+    File.write!(path, File.read!(path) |> String.replace("tracker:", "tracker:\n  archive_after_minutes: 4320\n  archive_done_state_id: exact", global: false))
     assert :ok = WorkflowStore.force_reload()
     defaults = Req.default_options()
     on_exit(fn -> Req.default_options(defaults) end)
     owner = self()
 
-    for {body, expected} <- [
-          {%{"data" => %{"issues" => %{"nodes" => [], "pageInfo" => %{"hasNextPage" => false}}}}, ""},
-          {%{"errors" => [%{"message" => "no access"}]}, "could not be verified"}
+    for {body, expected, status} <- [
+          {%{"data" => %{"issues" => %{"nodes" => [], "pageInfo" => %{"hasNextPage" => false}}}}, "", "verified_empty"},
+          {%{"errors" => [%{"message" => "no access"}]}, "could not be verified", "failed"}
         ] do
       Req.default_options(
         plug: fn conn ->
@@ -96,9 +99,14 @@ defmodule SymphonyElixir.LinearArchiverTest do
         end
       )
 
+      started = DateTime.utc_now()
       log = capture_log(fn -> assert {:noreply, "write"} = Archiver.handle_info(:sweep, "write") end)
       assert log =~ expected
       assert_received {:transport, "api.linear.app", ["write"]}
+      assert %{"status" => ^status, "checked_at" => checked} = dir |> Path.join(".archive-poll") |> File.read!() |> Jason.decode!()
+      assert {:ok, timestamp, 0} = DateTime.from_iso8601(checked)
+      assert DateTime.compare(timestamp, started) != :lt
+      assert DateTime.compare(timestamp, DateTime.utc_now()) != :gt
     end
   end
 
@@ -225,6 +233,66 @@ defmodule SymphonyElixir.LinearArchiverTest do
   end
 
   @tag :tmp_dir
+  test "a private exact Done poll distinguishes a verified empty list from a failed refresh", %{tmp_dir: dir} do
+    File.chmod!(dir, 0o700)
+    tracker = Map.merge(@tracker, %{archive_done_state_id: "private-state", time_dir: dir})
+    poll = Path.join(dir, ".archive-poll")
+    empty = fn _, _, _ -> page([], nil) end
+    assert :ok = Archiver.sweep(%{tracker | archive_after_minutes: nil}, "write", @now, empty)
+    assert :ok = Archiver.sweep(%{tracker | archive_done_state_id: nil}, "write", @now, empty)
+    refute File.exists?(poll)
+
+    assert :ok = Archiver.sweep(tracker, "write", @now, empty)
+    first = File.lstat!(poll)
+    assert Bitwise.band(first.mode, 0o777) == 0o600
+    expected = %{"checked_at" => DateTime.to_iso8601(@now), "status" => "verified_empty", "candidate_count" => 0, "archived_count" => 0}
+    assert Jason.decode!(File.read!(poll)) == expected
+
+    later = DateTime.add(@now, 300)
+    failed = fn _, _, _ -> {:error, {:invalid, "private detail"}} end
+    assert {:error, :list_failed} = Archiver.sweep(tracker, "write", later, failed)
+    assert Jason.decode!(File.read!(poll)) == %{expected | "checked_at" => DateTime.to_iso8601(later), "status" => "failed", "candidate_count" => nil}
+    refute first.inode == File.lstat!(poll).inode
+    assert File.ls!(dir) == [".archive-poll"]
+    assert Path.wildcard(Path.join(dir, "*.json"), match_dot: true) == []
+
+    malformed = fn _, _, _ -> page([nil], nil) end
+    assert :ok = Archiver.sweep(tracker, "write", @now, malformed)
+    assert %{"status" => "failed", "candidate_count" => nil} = Jason.decode!(File.read!(poll))
+  end
+
+  @tag :tmp_dir
+  test "poll publication never follows links or repairs unsafe paths", %{tmp_dir: dir} do
+    File.chmod!(dir, 0o700)
+    tracker = Map.merge(@tracker, %{archive_done_state_id: "s", time_dir: dir})
+    poll = Path.join(dir, ".archive-poll")
+    outside = Path.join(dir, "unrelated")
+    File.write!(outside, "unchanged")
+    File.chmod!(outside, 0o640)
+    File.ln_s!(outside, poll)
+    empty = fn _, _, _ -> page([], nil) end
+    assert :ok = Archiver.sweep(tracker, "write", @now, empty)
+    assert File.read_link!(poll) == outside
+    assert File.read!(outside) == "unchanged"
+    assert Bitwise.band(File.lstat!(outside).mode, 0o777) == 0o640
+    File.rm!(poll)
+    File.write!(poll, "not a private poll")
+    File.chmod!(poll, 0o644)
+    assert :ok = Archiver.sweep(tracker, "write", @now, empty)
+    assert File.read!(poll) == "not a private poll"
+    assert Bitwise.band(File.lstat!(poll).mode, 0o777) == 0o644
+    File.rm!(poll)
+    alias_path = Path.join(dir, "linked")
+    File.ln_s!(dir, alias_path)
+    assert :ok = Archiver.sweep(%{tracker | time_dir: alias_path}, "write", @now, empty)
+    refute File.exists?(poll)
+    File.chmod!(dir, 0o750)
+    assert :ok = Archiver.sweep(tracker, "write", @now, empty)
+    refute File.exists?(poll)
+    assert Bitwise.band(File.lstat!(dir).mode, 0o777) == 0o750
+  end
+
+  @tag :tmp_dir
   test "a conflicting time receipt holds just that issue across sweeps", %{tmp_dir: dir} do
     tracker = Map.merge(@tracker, %{archive_done_state_id: "s", time_dir: dir})
     [blocked, ready] = MapSet.to_list(MapSet.new(["first", "second"]))
@@ -261,6 +329,7 @@ defmodule SymphonyElixir.LinearArchiverTest do
 
   @tag :tmp_dir
   test "exact Done uses the current continuous interval, records manual time before archiving and rechecks", %{tmp_dir: dir} do
+    File.chmod!(dir, 0o700)
     tracker = Map.merge(@tracker, %{archive_done_state_id: "s", time_dir: dir})
 
     good =
@@ -298,11 +367,13 @@ defmodule SymphonyElixir.LinearArchiverTest do
       Process.put(:reads, reads)
       assert :ok = Archiver.sweep(tracker, "write", @now, request)
       refute_received :manual_archive
+      assert %{"status" => "checked", "candidate_count" => 1, "archived_count" => 0} = dir |> Path.join(".archive-poll") |> File.read!() |> Jason.decode!()
     end
 
     Process.put(:reads, [good, good])
     assert :ok = Archiver.sweep(tracker, "write", @now, request)
     assert_received :manual_archive
+    assert %{"status" => "checked", "candidate_count" => 1, "archived_count" => 1} = dir |> Path.join(".archive-poll") |> File.read!() |> Jason.decode!()
     [file] = Path.wildcard(Path.join(dir, "intervals/*.json"))
     File.write!(file, "unexpected")
 

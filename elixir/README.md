@@ -610,6 +610,20 @@ Exact Done queries filter by state and completion age. The coordinator syncs
 the receipt and its directory before archiving. A conflicting receipt holds
 only that issue. Queues without this option retain the terminal policy.
 
+For exact Done sweeps, the coordinator also replaces a private JSON file
+named `.archive-poll` in the existing work time directory. Its `checked_at`
+is the UTC start of the last recorded poll. Compare it with startup and
+the five-minute sweep interval. A missing or stale file leaves poll health
+unknown. The directory must be private (`0700`) with no symlink components.
+An unsafe destination prevents publication without changing archive decisions.
+
+The `status` is `verified_empty` for a complete empty list, `checked` for
+a nonempty list that may include skipped issues, or `failed` for a failed
+sweep or malformed list. `candidate_count` counts distinct listed issues
+and is null when the list could not be verified. `archived_count` counts
+confirmed archives during that poll. The file contains no issue details
+and is separate from the per-issue JSON records.
+
 The operator uses a trusted bare checkout by default for hash-verified open
 head reads. An explicit changeset inventory takes precedence. Mutable GitHub
 evidence and merged commit verification remain fresh. Detailed GitHub request

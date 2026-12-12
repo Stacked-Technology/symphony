@@ -593,6 +593,73 @@ def act_once(directory, failure, now, dispatch):
     return action
 
 
+def verified_pull_set(expected, proofs, *, accepted_merges=None, covered=(), cleaned=()):
+    """Require an exact assignment of independently verified merges to an issue.
+
+    The adapter must first establish repository, ownership, immutable admission,
+    member ancestry and current inclusion for each proof, and independently
+    verify the disposition of each covered PR. No record here grants approval.
+    """
+    if (not isinstance(expected, list) or not expected or not isinstance(proofs, list)
+            or len(expected) != len(proofs)):
+        return False
+    for numbers in (covered, cleaned):
+        if (not isinstance(numbers, (list, tuple)) or not all(_positive(n) for n in numbers)
+                or len(set(numbers)) != len(numbers)):
+            return False
+    if set(covered) != set(cleaned):
+        return False
+    for proof in proofs:
+        if (not isinstance(proof, dict) or not _positive(proof.get("number"))
+                or not isinstance(proof.get("branch"), str) or not proof["branch"].strip()
+                or not all(_sha(proof.get(key)) for key in ("member", "merge", "head", "base"))
+                or proof["base"] == proof["head"]):
+            return False
+        if proof["branch"].startswith("symphony-batches/") and proof["branch"] != "symphony-batches/" + proof["head"]:
+            return False
+    if any(len({p[key] for p in proofs}) != len(proofs) for key in ("number", "member", "merge")):
+        return False
+    batch_heads = [p["head"] for p in proofs if p["branch"].startswith("symphony-batches/")]
+    if len(batch_heads) != len(set(batch_heads)):
+        return False
+    remaining = {p["number"]: p for p in proofs}
+    if set(covered).intersection(remaining):
+        return False
+    if accepted_merges is not None and (
+            not isinstance(accepted_merges, list) or not all(_sha(m) for m in accepted_merges)
+            or len(accepted_merges) != len(proofs)
+            or set(accepted_merges) != {p["merge"] for p in proofs}):
+        return False
+    # Resolve numbered pins first. A branch-only pin must have one possible
+    # match. The single discoverable batch cannot absorb missing explicit PRs.
+    wildcard = False
+    branches = []
+    for pin in expected:
+        if not isinstance(pin, dict):
+            return False
+        if set(pin) == {"batch"} and pin["batch"] is True:
+            if wildcard:
+                return False
+            wildcard = True
+        elif set(pin) == {"branch"}:
+            branches.append(pin["branch"])
+        elif set(pin) in ({"branch", "number"}, {"branch", "number", "changeset"}) and _positive(pin["number"]):
+            proof = remaining.pop(pin["number"], None)
+            if (not proof or proof["branch"] != pin["branch"]
+                    or "changeset" in pin and proof["member"] != pin["changeset"]):
+                return False
+        else:
+            return False
+    for branch in branches:
+        matches = [n for n, p in remaining.items() if p["branch"] == branch]
+        if len(matches) != 1:
+            return False
+        del remaining[matches[0]]
+    if wildcard:
+        return len(remaining) == 1 and next(iter(remaining.values()))["branch"].startswith("symphony-batches/")
+    return not remaining
+
+
 def eligible_done(issue, review, proof):
     """Check independently attested scope against a verified merge receipt.
 

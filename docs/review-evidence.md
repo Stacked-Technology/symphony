@@ -28,3 +28,24 @@ An inconclusive review stays open.
 A matching excerpt is a provenance check. The independent review still owns
 semantic correctness, including whether the test exercises the requirement.
 Never take a reviewer verdict, test receipt or path allowlist from a worker.
+
+## Independent members of one admitted batch
+
+Use the trusted submission ledger to authenticate one arrival per changeset,
+in order. Each arrival records the issue identifier, admitted base, member
+commit and member tree. Require an unambiguous mapping. Verify any refresh
+from the original submission separately and reject quarantined revisions.
+
+Call batch_member with the candidate, arrivals, issue, protected merge commit
+and a trusted Git reader. The reader must preserve NUL delimiters, disable
+object replacement and external configuration, and raise on errors. The helper
+walks the ordered two-parent merge chain and compares every link's paths,
+modes and old and new blobs against its member's changes from the admitted
+base. Even a clean merge involving a shared test file is ineligible.
+
+Use the returned base, member and member tree for the independent diff.
+Include the returned paths as batch_paths and the batch_head, batch_tree
+and batch_merge fields in the assessment subject. Bind each passing case to
+that same aggregate, exact admission and member. A missing path, changed
+blob, ambiguous case or changed attempt leaves the issue open. Recheck the
+provider's protected merge, issue scope and claim before any transition.

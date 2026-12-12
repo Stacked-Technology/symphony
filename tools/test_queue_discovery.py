@@ -1,6 +1,6 @@
 import unittest
 
-from queue_discovery import classify, fingerprint, overlap_groups
+from queue_discovery import classify, dispatch_scopes, fingerprint, overlap_groups
 from queue_policy import schedule
 
 
@@ -101,3 +101,51 @@ class DiscoveryTests(unittest.TestCase):
         self.assertEqual(overlap_groups(rows), {"a": "layout", "b": "layout", "c": "layout", "d": "scope/d"})
         rows["c"]["groups"] = ["clock"]
         self.assertEqual(overlap_groups(rows), {"a": None, "b": None, "c": None, "d": "scope/d"})
+
+    def test_dispatch_keeps_unselected_bridges_out_of_priority_and_capacity(self):
+        entries = {k: dict(paths=["src/" + k + ".py"], resources=["unit/" + k]) for k in "abcd"}
+        entries["bridge"] = dict(paths=["src/a.py", "src/b.py"], resources=["unit/c", "unit/d"])
+        for hold in (None, "waiting for dependency"):
+            entries["bridge"]["hold"] = hold
+            bindings, carry = dispatch_scopes(entries)
+            self.assertFalse(carry)
+            self.assertEqual(len({x["group"] for x in bindings.values()}), 5)
+            for state in ("todo", "backlog"):
+                rows = [dict(item, id=k, state=state, priority=1 if k in "abcd" else 2,
+                             actionable=True, dependencies_clear=True) for k, item in bindings.items()]
+                plan = schedule(rows, 4, [])
+                self.assertEqual(plan["start" if state == "todo" else "promote"], list("abcd"))
+                self.assertEqual(plan["waiting"]["bridge"], hold or "overlap")
+            busy, _ = dispatch_scopes(entries, owners=["bridge"])
+            self.assertTrue(all(busy[k]["hold"] for k in "abcd"))
+
+    def test_direct_binding_survives_missing_owner_until_explicit_release(self):
+        original = {"owner": dict(paths=["src/Clock.py"], groups=["layout"], resources=["clock"])}
+        rows = {"source": dict(paths=["src/clock.py"]),
+                "test": dict(paths=["tests/check.py"], resources=["CLOCK"]),
+                "other": dict(paths=["src/other.py"], groups=["layout"]),
+                "new": dict(paths=["src/new.py"]), "free": dict(paths=["src/free.py"])}
+        changed = dict(rows, owner=dict(paths=["src/new.py"]))
+        bindings, carry = dispatch_scopes(changed, owners=["owner"], previous=original)
+        self.assertEqual(bindings["owner"]["hold"], "reserved work group changed")
+        self.assertIsNone(bindings["free"]["hold"])
+        missing, again = dispatch_scopes(rows, owners=["owner"], protected=carry)
+        self.assertEqual(again, carry)
+        for key in ("source", "test", "other", "new"):
+            self.assertTrue(bindings[key]["hold"])
+            self.assertTrue(missing[key]["hold"])
+        fresh, carry = dispatch_scopes(rows, protected=again)
+        self.assertFalse(carry)
+        self.assertFalse(any(entry["hold"] for entry in fresh.values()))
+
+    def test_ambiguous_assignment_blocks_itself_and_retains_every_owned_group(self):
+        rows = {"bridge": dict(paths=["src/render.py"], groups=["clock", "layout"]),
+                "time": dict(groups=["clock"]), "view": dict(groups=["layout"]),
+                "review": dict(groups=["clock"], hold="approval")}
+        bindings, _ = dispatch_scopes(rows)
+        self.assertIsNone(bindings["bridge"]["group"])
+        self.assertEqual(bindings["bridge"]["hold"], "ambiguous work groups")
+        self.assertFalse(bindings["time"]["hold"] or bindings["view"]["hold"])
+        bindings, _ = dispatch_scopes(rows, owners=["bridge"])
+        self.assertTrue(bindings["time"]["hold"] and bindings["view"]["hold"])
+        self.assertEqual(bindings["review"]["hold"], "approval")
