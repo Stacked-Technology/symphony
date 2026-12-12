@@ -75,6 +75,34 @@ def independent_batches(entries, limit):
     return [members for members, _ in batches]
 
 
+def repair_scope(scope, failure, submission, claim, *, active_state, previous=None):
+    """Bind a repair to its discovery record. Return (digest, dependency_pending).
+
+    A clear scope permits fresh diagnosis, never dispatch on its own. The
+    caller must check path permissions and re-read under the worker lease.
+    """
+    bound = dict(scope, hold=None)
+    # overlap_groups names an unpinned component after its lowest issue ID.
+    # A newly discovered neighbour may change that name alone.
+    computed = bool(re.fullmatch(r"scope/[^/]+", scope.get("group") or ""))
+    if computed:
+        del bound["group"]
+    binding = digest([bound, computed, failure, submission, claim])
+    if previous is not None and previous != binding:
+        raise ValueError("scope")
+    hold = scope.get("hold")
+    if hold is None:
+        return binding, False
+    if (hold != "dependency" or not active_state or scope.get("state") != active_state
+            or not all(scope.get(k) for k in ("id", "revision", "interval", "fingerprint", "paths", "criteria"))
+            or not failure.get("issue") or not submission or submission.get("state") != "submitted"
+            or submission.get("id") != scope["id"] or submission.get("issue") != failure["issue"]
+            or not claim or claim.get("identifier") != failure["issue"] or not claim.get("confirmed_at")
+            or (claim.get("progress_started_at") or claim.get("state_started_at")) != scope["interval"]):
+        raise ValueError("scope")
+    return binding, True
+
+
 def failure_action(failure, now, delays=(60, 300)):
     """Return the next eligible action for an exact authenticated failure."""
     if failure.get("kind") == "changes_requested":
@@ -275,14 +303,19 @@ def _verified_review(repair):
             and review.get("base") == repair["source_base"] and review.get("tree") == repair["source_tree"]
             and isinstance(review.get("finding"), str) and bool(review["finding"].strip())
             and isinstance(review["criteria"], str) and bool(review["criteria"].strip())
-            and _valid_paths(review.get("paths")))
+            and _valid_paths(review.get("paths"))
+            and ("companion_test" not in review
+                 or (len(review["paths"]) == 2 and review["companion_test"] == review["paths"][1])))
 
 
-def review_repair(submission, arrival, review, *, repository, stage, interval, approved_paths, git):
+def review_repair(submission, arrival, review, *, repository, stage, interval, approved_paths, git,
+                  approved_test_paths=()):
     """Return one scoped repair for an independently authenticated change request.
 
     The trusted adapter owns the review, path allowlist and Git object store.
-    A worker report or general review comment cannot supply that authority.
+    For a missing regression, it also verifies the source/test pairing and
+    passes an independently authorized test inventory. Never infer either
+    permission from a worker report or from the reviewer alone.
     """
     if (not submission or submission.get("state") != "submitted" or not arrival
             or not isinstance(review, dict) or not approved_paths):
@@ -298,7 +331,16 @@ def review_repair(submission, arrival, review, *, repository, stage, interval, a
             or git("rev-parse", source + "^{tree}") != tree or git("merge-base", base, source) != base):
         return None
     changed = git("diff", "--no-ext-diff", "--no-renames", "--name-only", "-z", base, source)
-    if not changed.endswith("\0") or not set(review["paths"]).issubset(changed[:-1].split("\0")):
+    if not changed.endswith("\0"):
+        return None
+    files = set(changed[:-1].split("\0"))
+    if "companion_test" in review:
+        anchor, test = review["paths"]
+        if (not isinstance(approved_test_paths, (set, frozenset))
+                or test not in approved_test_paths or anchor not in files
+                or not files.isdisjoint(approved_test_paths) or not files.issubset(approved_paths)):
+            return None
+    elif not set(review["paths"]).issubset(files):
         return None
     return repair
 

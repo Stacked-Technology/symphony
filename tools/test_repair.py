@@ -75,6 +75,90 @@ class RepairTest(unittest.TestCase):
         review["paths"].append("other")
         self.assertIsNone(policy.claim_repair(posted, repair, self.claim, **current))
 
+    def test_reopened_dependency_defers_only_the_same_bound_failure(self):
+        scope = dict(id="id", interval="t", revision="rev", state="active", fingerprint="fp",
+                     paths=["lib/source"], criteria={"retry": "Retry once"}, hold="dependency")
+        failure = dict(self.failure, issue="EX-1")
+
+        def check(row, previous=None, event=failure, submission=self.posted, claim=self.claim):
+            return policy.repair_scope(row, event, submission, claim, active_state="active",
+                                       previous=previous)
+
+        binding, waiting = check(scope)
+        self.assertTrue(waiting)
+        self.assertEqual(check(scope, binding), (binding, True))
+        resolved = dict(scope, hold=None)
+        self.assertEqual(check(resolved, binding), (binding, False))
+        for row in (dict(scope, hold="owner"), dict(scope, state="closed"), dict(scope, paths=[])):
+            with self.assertRaises(ValueError):
+                check(row)
+        for change in (dict(paths=["lib/other"]), dict(interval="new"), dict(revision="new"),
+                       dict(hold="approval"), dict(criteria={"retry": "Retry twice"})):
+            with self.assertRaises(ValueError):
+                check(dict(resolved, **change), binding)
+        for change in (dict(event=dict(failure, run_id=31)), dict(claim=dict(self.claim, repair_count=1)),
+                       dict(submission=dict(self.posted, head="a"*40))):
+            with self.assertRaises(ValueError):
+                check(resolved, binding, **change)
+
+    def test_renamed_overlap_leader_is_not_a_scope_change(self):
+        scope = dict(id="id", interval="t", revision="rev", state="active", fingerprint="fp",
+                     group="scope/EX-2", paths=["lib/source"], criteria={"retry": "Retry once"})
+        failure = dict(self.failure, issue="EX-1")
+
+        def check(**changes):
+            return policy.repair_scope(dict(scope, **changes), failure, self.posted, self.claim,
+                                       active_state="active", previous=binding)
+
+        binding = None
+        binding, _ = check(hold="dependency")
+        self.assertEqual(check(group="scope/EX-1"), (binding, False))
+        for group in (None, "fixed-group", "scope/", "scope/invalid/group"):
+            with self.assertRaises(ValueError):
+                check(group=group)
+        with self.assertRaises(ValueError):
+            check(group="scope/EX-1", hold="overlap")
+
+    def test_missing_regression_requires_a_reviewed_pair_and_independent_test_inventory(self):
+        posted = dict(self.posted, base="b"*40)
+        receipt = dict(issue="EX-1", base=posted["base"], head=posted["head"], tree="c"*40)
+        source, test = "lib/retry.py", "tests/test_retry.py"
+        review = dict(self.context, head=posted["head"], base=posted["base"], tree=receipt["tree"],
+                      verified=True, paths=[source, test], finding="audit-2", companion_test=test,
+                      criteria="Verify that a successful retry never repeats the write.")
+        approved = {source, test, "lib/other.py"}
+        options = dict(repository="org/repo", stage="next", interval="t", approved_paths=approved)
+
+        def plan(finding=review, changed=source+"\0", **kwargs):
+            def git(*args):
+                return {"merge-base": posted["base"], "rev-parse": receipt["tree"],
+                        "diff": changed}[args[0]]
+            return policy.review_repair(posted, receipt, finding, git=git, **{**options, **kwargs})
+
+        self.assertIsNone(plan())
+        tests = {test}
+        repair = plan(approved_test_paths=tests)
+        self.assertEqual(repair["review"], review)
+        current = dict(self.context, current_review=review)
+        claimed = policy.claim_repair(posted, repair, self.claim, **current)
+        self.assertEqual(claimed["repair_count"], 1)
+        self.assertIsNone(policy.claim_repair(posted, repair, claimed, **current))
+        for wrong in (set(), {"lib/other.py"}, {source, test}, test, None):
+            self.assertIsNone(plan(approved_test_paths=wrong))
+        self.assertIsNone(plan(approved_test_paths=tests, approved_paths={source}))
+        for changed in ("", source, "lib/other.py\0", f"{source}\0{test}\0", f"{source}\0outside\0"):
+            self.assertIsNone(plan(approved_test_paths=tests, changed=changed))
+        ordinary = review.copy()
+        del ordinary["companion_test"]
+        for stale in (ordinary, dict(review, companion_test=None), dict(review, companion_test=source),
+                      dict(review, paths=[test]), dict(review, paths=[test, source]),
+                      dict(review, paths=[source, test, "lib/other.py"]), dict(review, interval="t2")):
+            self.assertIsNone(plan(stale, approved_test_paths=tests))
+            self.assertIsNone(policy.claim_repair(posted, repair, self.claim, **self.context,
+                                                  current_review=stale))
+        # With a test in the submitted diff the ordinary policy still applies.
+        self.assertIsNotNone(plan(ordinary, changed=f"{source}\0{test}\0"))
+
     def test_exact_failed_step_and_unique_owner(self):
         members = [self.member, dict(issue="EX-2", head="f"*40, paths=["docs/page"])]
         gate = dict(self.job, id=35, name="gate")
