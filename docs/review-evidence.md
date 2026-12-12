@@ -49,3 +49,18 @@ and batch_merge fields in the assessment subject. Bind each passing case to
 that same aggregate, exact admission and member. A missing path, changed
 blob, ambiguous case or changed attempt leaves the issue open. Recheck the
 provider's protected merge, issue scope and claim before any transition.
+
+## Replacement submissions on the same claim
+
+A provider that tracks submissions must include `source_head`, `source_base`
+and `completion_binding` together in the assessment subject and each passing
+case receipt. Derive the binding from the current private ownership, claim,
+submission and repair records with `queue_policy.completion_binding`. A direct
+submission matches the admitted member and base. For a refreshed submission,
+prove the exact chain from the original head with `verified_refresh` and
+match the original base to the recorded arrival before binding any result.
+
+Recheck the records before saving a review and before writing the tracker.
+Preserve superseded reviews for audit. A different binding, missing proof
+or an older unbound review requires a new independent assessment. Callers
+that have no submission ledger may still omit all three fields.

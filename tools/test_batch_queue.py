@@ -101,6 +101,65 @@ class QueueTest(unittest.TestCase):
         self.assertEqual([], self.tick(prepare=changed)["selected"])
         self.assertEqual(self.first, self.tick(validator="v2")["selected"])
 
+    def test_cleared_review_resumes_without_a_third_plan(self):
+        def published(n):
+            candidate = dict(head=str(n) * 40, base=self.base, tree="d" * 40)
+            return dict(status="published", url=f"pr/{n}", intent={"candidate": candidate})
+
+        first, second = published(1), published(2)
+        path = self.root / "active-delivery.json"
+        waiting = self.root / ("waiting-" + "1" * 40 + ".json")
+        queue._save(waiting, first)
+        queue._save(path, second)
+        states = {"pr/1": "review", "pr/2": "review"}
+        moves = []
+
+        def observe(row, *, parked):
+            return states[row["url"]]
+
+        def move(row, *, park, action):
+            moves.append((row["url"], park))
+            return queue.move_published(self.root, row, park=park,
+                                        authorize=lambda saved: states[saved["url"]] == action)
+
+        def poll():
+            records = [json.loads(p.read_bytes()) for p in sorted(self.root.glob("waiting-*.json"))]
+            current = json.loads(path.read_bytes()) if path.exists() else {"status": "ready"}
+            return queue.rotate_published(current, records, prepared=False, observe=observe, move=move)
+
+        self.assertEqual(second, poll())
+        self.assertFalse(moves)
+        states["pr/1"] = "resume"
+        self.assertEqual({"status": "ready"}, poll())
+        self.assertFalse(path.exists())
+        states["pr/1"] = "review"  # Review was requested again between polls.
+        self.assertEqual({"status": "ready"}, poll())
+        self.assertEqual([("pr/2", True)], moves)
+        states["pr/1"] = "resume"
+        self.assertEqual(first, poll())
+        self.assertEqual(first, json.loads(path.read_bytes()))
+        self.assertEqual([("pr/2", True), ("pr/1", False)], moves)
+
+    def test_rotation_keeps_active_checks_and_requires_fresh_authority(self):
+        active = {"status": "published"}
+        waiting = [{"url": "unknown"}, {"url": "eligible"}]
+
+        def observe(row, *, parked):
+            if not parked:
+                return current
+            if row == waiting[0]:
+                raise TimeoutError()
+            return action
+
+        for action in ("resume", "repair", "stale"):
+            for current in ("ready", "unknown", "review"):
+                attempts = []
+                result = queue.rotate_published(
+                    active, waiting, prepared=False, observe=observe,
+                    move=lambda row, **kw: attempts.append(row) or False)
+                self.assertEqual(active, result)
+                self.assertEqual([active] if current == "review" else [], attempts)
+
     def test_held_journal_survives_restart_does_not_claim_unrelated_work(self):
         candidate = dict(head="c" * 40, base=self.base, tree="d" * 40, changesets=["1" * 40])
         record = dict(status="published", url="pr/1", intent={"candidate": candidate})

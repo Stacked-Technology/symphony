@@ -24,15 +24,24 @@ base reader. Use an owner-only directory outside all worker checkouts.
    A result contains per-plan states and at most one selection. The persistent
    cache key includes repository, target, base, contents, scope and validator.
    Change the validator version when check inputs change.
-4. For an open PR waiting for approval after CI, call `move_published` under
-   the shared admission lease. The authorization callback must verify the
+4. Call `rotate_published` in the serialized progress poll with the current
+   journal, waiting journals in order and a `prepared` flag for new work.
+   Supply `observe(record, parked=...)` and `move(record, park=..., action=...)`.
+   Return `review` for the active PR only after verifying settled CI and an
+   outstanding review. A waiting PR can return `resume`, `stale` or `repair`
+   to request the corresponding recovery path. Keep ambiguous states held.
+   If every PR still needs review and no work is prepared, journals stay put.
+   Each poll can move one journal. A later poll must observe the waiting PRs
+   again before restoring one to the empty active journal.
+5. Implement `move` using `move_published` under the shared admission lease.
+   Before parking, the authorization callback must verify the
    exact current PR, target, settled CI attempt and absence of a pending merge.
    The function moves the published journal atomically under the original
    intent lock. Keep the waiting PR's members and shared resources reserved
    across restarts. Recheck reviewer requests and surface the exact decision
    to the [designated owner](../tools/DECISION_DELIVERY.md). Route changes
    requested through the existing scoped repair path.
-5. Before claiming, reselect with all waiting work reserved under the same
+6. Before claiming, reselect with all waiting work reserved under the same
    admission lease. Recheck current owner, base, head and tree before taking
    any protected action. Resume a parked PR only after checking for new
    activity. A stale candidate must go back to the existing rebase and
@@ -41,8 +50,9 @@ base reader. Use an owner-only directory outside all worker checkouts.
    to reuse a stale CI result.
 
 For example, if A waits for review after CI, B touches a different component,
-and C edits A's schema, B can progress while C waits. After B lands, A must
-be checked against the new base. The previous review and checks remain in
+and C edits A's schema, B can progress while C waits. If B then needs review
+and A clears, park B and resume A even though C remains blocked. If B lands
+first, check A against the new base. The previous review and checks remain in
 the historical journal. A main release uses its own
 [protected release poll](../tools/RELEASE_SCHEDULE.md).
 

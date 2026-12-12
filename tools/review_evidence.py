@@ -20,6 +20,7 @@ def _text(value):
     return isinstance(value, str) and bool(value.strip())
 
 
+_SOURCE = ("source_head", "source_base", "completion_binding")
 _BATCH = ("batch_head", "batch_tree", "batch_merge")
 _RAW = re.compile(r":(000000|100644|100755) (000000|100644|100755) "
                   r"([a-f0-9]{40}) ([a-f0-9]{40}) ([AMD])")
@@ -114,6 +115,14 @@ def assessment_key(subject, requirements):
             return None
     if subject["member"] == subject["base"] or subject.get("minimum") not in _LEVELS:
         return None
+    if any(k in subject for k in _SOURCE):
+        source, base, binding = (subject.get(k) for k in _SOURCE)
+        # A direct submission has exactly the admitted base. A recorded refresh
+        # must change both. The caller must separately prove the Git lineage.
+        if (not all(_text(x) and _OID.fullmatch(x) and x != "0"*40 for x in (source, base))
+                or source == base or not _text(binding) or not re.fullmatch("[a-f0-9]{64}", binding)
+                or (source == subject["member"]) != (base == subject["base"])):
+            return None
     if any(k in subject for k in (*_BATCH, "batch_paths")):
         paths = subject.get("batch_paths")
         if (not all(_text(subject.get(k)) and _OID.fullmatch(subject[k]) for k in _BATCH)
@@ -172,7 +181,8 @@ def acceptance(subject, requirements, review, *, code, tests, passed):
         result = passed.get((path, case))
         if (not isinstance(result, dict) or result.get("status") != "passed"
                 or not _text(result.get("receipt"))
-                or any(result.get(k) != subject.get(k) for k in _BATCH)
+                or any((k in result) != (k in subject) or result.get(k) != subject.get(k)
+                       for k in _SOURCE + _BATCH)
                 or any(result.get(k) != subject[k] for k in ("repository", "base", "member", "tree"))):
             return None
         criteria[key] = item["reason"]

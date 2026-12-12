@@ -593,6 +593,40 @@ def act_once(directory, failure, now, dispatch):
     return action
 
 
+def completion_binding(owner, submission, repair, claim, *, repository, stage, issue, tracker_id, interval):
+    """Bind a review to the current trusted submission, assignment and repair.
+
+    This digest detects changes, not provenance. The caller authenticates all
+    inputs and verifies the admitted member's lineage, including any refresh.
+    """
+    if (not all(isinstance(x, str) and x.strip() for x in (repository, stage, issue, tracker_id, interval))
+            or not all(isinstance(x, dict) for x in (owner, submission, claim))
+            or owner.get("identifier") != issue or owner.get("assignee") != claim.get("assignee")
+            or not isinstance(owner.get("pulls"), list) or not owner["pulls"]
+            or not all(isinstance(pin, dict) and pin for pin in owner["pulls"])
+            or submission.get("issue") != issue or submission.get("id") != tracker_id
+            or submission.get("state") != "submitted"
+            or not all(_sha(submission.get(k)) for k in ("base", "head"))
+            or submission["base"] == submission["head"]
+            or claim.get("identifier") != issue or not isinstance(claim.get("confirmed_at"), str)
+            or not claim["confirmed_at"].strip()
+            or (claim.get("progress_started_at") or claim.get("state_started_at")) != interval):
+        return None
+    if repair is None:
+        if claim.get("repair_claim") is not None or claim.get("repair_count", 0) != 0:
+            return None
+    elif (not isinstance(repair, dict) or repair.get("verified") is not True
+          or repair.get("lineage_verified") is not True or repair.get("issue") != issue
+          or repair.get("tracker_id") != tracker_id or repair.get("interval") != interval
+          or repair.get("repository") != repository or repair.get("stage") != stage
+          or repair.get("head") != claim.get("repair_claim")
+          or not all(_sha(repair.get(k)) and repair[k] != submission["head"]
+                     for k in ("head", "source", "member"))):
+        return None
+    return digest(["completion-v1", repository, stage, issue, tracker_id, interval,
+                   owner, submission, repair, claim])
+
+
 def verified_pull_set(expected, proofs, *, accepted_merges=None, covered=(), cleaned=()):
     """Require an exact assignment of independently verified merges to an issue.
 
@@ -671,6 +705,11 @@ def eligible_done(issue, review, proof):
         return False
     if any(not issue.get(k) or issue[k] != review.get(k) for k in ("id", "scope", "interval", "repository")):
         return False
+    if "completion_binding" in issue or "completion_binding" in review:
+        current = issue.get("completion_binding")
+        if (not isinstance(current, str) or not re.fullmatch("[0-9a-f]{64}", current)
+                or review.get("completion_binding") != current):
+            return False
     if not all(proof.get(k) == issue[k] for k in ("id", "repository", "interval", "scope")):
         return False
     if proof.get("contained") is not True or proof.get("member_verified") is not True:

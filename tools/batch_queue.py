@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import re
 import stat
+from subprocess import SubprocessError
 import tempfile
 
 
@@ -174,6 +175,42 @@ def advance(directory, *, repository, target, base, validator, plans, reserved, 
         if work and current_base() != base:
             report.update(stale=True, selected=[])
         return report
+
+
+def rotate_published(record, waiting, *, prepared, observe, move):
+    """Perform at most one authorized journal move per serialized poll.
+
+    A parked PR is already reserved, so it never appears in fresh preparation.
+    Observe only to choose a move. The adapter must recheck the exact PR and
+    admission under its lease when calling move_published.
+    """
+    active = record["status"] == "published"
+    if active:
+        if not (prepared or waiting) or observe(record, parked=False) != "review":
+            return record
+    elif record["status"] != "ready":
+        return record
+
+    if not active or not prepared:
+        for target in waiting:
+            try:
+                action = observe(target, parked=True)
+                if action not in ("resume", "stale", "repair"):
+                    continue
+                if active:
+                    # Park first. On the next poll, inspect the waiting PRs
+                    # again before restoring any one to the empty journal.
+                    break
+                if move(target, park=False, action=action) is True:
+                    return target
+            except (ValueError, TypeError, KeyError, OSError, SubprocessError):
+                continue
+        else:
+            return record
+
+    if move(record, park=True, action="review") is True:
+        return {"status": "ready"}
+    return record
 
 
 def move_published(journals, expected, *, park, authorize):
