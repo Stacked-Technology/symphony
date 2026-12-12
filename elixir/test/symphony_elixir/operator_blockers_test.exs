@@ -136,8 +136,9 @@ defmodule SymphonyElixir.OperatorBlockersTest do
 
     assert {:error, :blocker_not_recorded} = GenServer.call(server, {:report_operator_blocker, issue.id, %{}})
     send(worker, :report)
-    assert_receive {:report, :ok}
-    assert_receive {:duplicate, {:error, :blocker_not_recorded}}
+    # The worker must sync the record to disk before acknowledging it.
+    assert_receive {:report, :ok}, 1_000
+    assert_receive {:duplicate, {:error, :blocker_not_recorded}}, 1_000
     send(worker, :finish)
     send(server, {:DOWN, ref, :process, worker, :normal})
 
