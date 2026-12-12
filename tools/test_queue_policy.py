@@ -181,3 +181,50 @@ class QueueTest(unittest.TestCase):
             self.assertEqual(policy.release_action(dict(snapshot, **{gate: False})), "wait")
         self.assertEqual(policy.release_action(dict(snapshot, main="moved")), "stale")
         self.assertEqual(policy.release_action(dict(snapshot, conflict=True)), "owner_review")
+
+
+class IntendedPullsTest(unittest.TestCase):
+    def setUp(self):
+        self.a = dict(number=11, head="a"*40, base="b"*40, merge="c"*40, member="d"*40,
+                      branch="symphony-batches/" + "a"*40)
+        self.b = dict(number=12, head="e"*40, base=self.a["merge"], merge="f"*40, member="1"*40,
+                      branch="symphony-batches/" + "e"*40)
+        self.pin = dict(branch=self.a["branch"], number=11, changeset=self.a["member"])
+        self.expected = [self.pin, {"batch": True}]
+
+    def test_exact_set_and_each_covered_closure_are_required(self):
+        records = [self.b, self.a]
+        merges = [self.a["merge"], self.b["merge"]]
+        self.assertTrue(policy.verified_pull_set(self.expected, records, accepted_merges=merges,
+                                                covered=[22, 33], cleaned=[33, 22]))
+        self.assertFalse(policy.verified_pull_set(self.expected, records[:1]))
+        self.assertFalse(policy.verified_pull_set(self.expected[:1], records))
+        self.assertFalse(policy.verified_pull_set([], []))
+        for change in (dict(accepted_merges=[]), dict(accepted_merges=merges[:1]),
+                       dict(accepted_merges=merges[:1]*2), dict(accepted_merges=["2"*40, merges[1]]),
+                       dict(covered=[22]), dict(cleaned=[22]), dict(covered=[22, 33], cleaned=[22]),
+                       dict(covered=[11], cleaned=[11]), dict(covered=[True], cleaned=[True])):
+            self.assertFalse(policy.verified_pull_set(self.expected, records, **change))
+
+    def test_numbered_proof_cannot_fill_a_second_pin_or_wildcard(self):
+        records = [self.a, self.b]
+        for pin in (dict(self.pin, number=True), dict(self.pin, number=12), dict(self.pin, branch="other"),
+                    dict(self.pin, changeset=self.b["member"]), {"batch": True}, {"batch": 1}):
+            self.assertFalse(policy.verified_pull_set([{"batch": True}, pin], records))
+        for field in ("number", "member", "merge"):
+            self.assertFalse(policy.verified_pull_set(self.expected, [self.a, dict(self.b, **{field:self.a[field]})]))
+        for change in (dict(head="0"*40), dict(branch="unrelated"), dict(base=None), dict(member=""), dict(number=False)):
+            self.assertFalse(policy.verified_pull_set(self.expected, [self.a, dict(self.b, **change)]))
+
+    def test_two_merges_cannot_reuse_one_native_batch(self):
+        reused = dict(self.b, head=self.a["head"], branch=self.a["branch"])
+        proofs = [self.a, reused]
+        self.assertFalse(policy.verified_pull_set(self.expected, proofs))
+        self.assertFalse(policy.verified_pull_set(self.expected, proofs,
+                                                  accepted_merges=[p["merge"] for p in proofs]))
+
+    def test_numbered_pins_precede_branch_discovery(self):
+        solo = {"branch": "reviewed/topic"}
+        repeated = [dict(p, **solo) for p in (self.a, self.b)]
+        self.assertFalse(policy.verified_pull_set([solo, solo], repeated))
+        self.assertTrue(policy.verified_pull_set([solo, dict(solo, number=11)], repeated))

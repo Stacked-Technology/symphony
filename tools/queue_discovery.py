@@ -144,7 +144,10 @@ def classify(item, allowed, *, exclude=(), review=None):
 
 
 def overlap_groups(entries):
-    """Compute transitive path/resource collisions before ranking candidates.
+    """Compute connected components for offline analysis, not worker selection.
+
+    Use dispatch_scopes for dispatch. Unselected entries can otherwise
+    connect unrelated work through a common neighbour.
 
     An entry can provide a pinned group from the operator's existing catalog.
     A bridge between two pinned groups cannot silently rename either one.
@@ -173,3 +176,57 @@ def overlap_groups(entries):
         names = pinned[group]
         result[key] = None if len(names) > 1 else next(iter(names), "scope/" + group)
     return result
+
+
+def dispatch_resources(entry):
+    """Return normalized direct conflicts, keeping paths and logical resources distinct."""
+    return sorted({"path/" + path.casefold() for path in entry.get("paths", ())}
+                  | {"resource/" + name.casefold() for name in entry.get("resources", ())})
+
+
+def _binding(key, entry):
+    groups = set(entry.get("groups", ()))
+    resources = dispatch_resources(entry)
+    if len(groups) == 1:
+        group, = groups
+    elif groups or not resources:
+        group = None
+    else:
+        group = "scope/" + key
+    hold = "ambiguous work groups" if len(groups) > 1 else entry.get("hold")
+    fields = dict(group=group, resources=resources, hold=hold)
+    tokens = set(resources) | {"group/" + name for name in groups}
+    if group:
+        tokens.add("group/" + group)
+    return fields, tokens
+
+
+def dispatch_scopes(entries, owners=(), *, previous=None, protected=None):
+    """Resolve direct conflicts against known owners before ranking work.
+
+    Pass confirmed owners separately from candidates. Keep previously observed
+    resources reserved through a partial read or scope change. The returned
+    protection map is blocking evidence only, never permission to resume.
+    """
+    previous, protected = previous or {}, protected or {}
+    bindings, tokens = {}, {}
+    for key, entry in entries.items():
+        bindings[key], tokens[key] = _binding(key, entry)
+
+    reservations, carry = {}, {}
+    for key in set(owners):
+        current = tokens.get(key, set())
+        earlier = set(protected.get(key, ()))
+        if key in previous:
+            earlier.update(_binding(key, previous[key])[1])
+        if earlier - current:
+            carry[key] = sorted(earlier | current)
+            if key in bindings and not bindings[key]["hold"]:
+                bindings[key]["hold"] = "reserved work group changed"
+        for token in current | earlier:
+            reservations.setdefault(token, set()).add(key)
+
+    for key, fields in bindings.items():
+        if not fields["hold"] and any(reservations.get(token, set()) - {key} for token in tokens[key]):
+            fields["hold"] = "existing implementation or submission in this group"
+    return bindings, carry

@@ -59,12 +59,16 @@ requires fresh verification. A review cannot clear a hard exclusion.
 
 ## Dispatch and recovery
 
-1. Group approved work with `overlap_groups`. Pass exact `paths`, shared
-   `resources` such as a source and its test, and any existing work `groups`
-   for each issue. Overlap is transitive. If a candidate bridges multiple
-   existing groups its result is `None` and it must wait.
-2. Feed actionable entries, surviving claims and held leases to
-   `queue_policy.schedule`. Only promote the returned shortfall. Before
+1. Call `dispatch_scopes` before ranking. Each entry supplies exact `paths`,
+   logical `resources` shared by a source and its tests, and an optional
+   list of approved `groups`. Include the current `hold` from classification.
+   A scope spanning multiple named groups waits for review. An unselected
+   issue touching two files cannot make independent owners of those files
+   conflict. Use `overlap_groups` only for offline analysis of connected
+   components. It combines conflicts transitively.
+2. Pass the returned group, resources and hold to `queue_policy.schedule`
+   or `prepare_dispatch`. Include current leases in `occupied` and outstanding
+   timer claims in `retrying`. Only promote the returned shortfall. Before
    each promotion and worker start, recheck the tracker state, revision,
    scope, owner and dependencies. Keep the issue's exclusive lease.
 3. Store the issue identity, classification, state interval and exact
@@ -75,6 +79,27 @@ requires fresh verification. A review cannot clear a hard exclusion.
 4. Verify the actual changed files against the approved scope before
    submission. Independent review, checks, protected admission, production
    permissions and issue completion each retain their own evidence rules.
+
+For example, the trusted adapter can keep direct reservations across polls
+without copying issue descriptions or granting a new claim.
+
+```python
+bindings, carry = dispatch_scopes(
+    scopes, owners=reserved_ids, previous=last_scopes, protected=last_carry
+)
+rows = [dict(item, **bindings[item["id"]]) for item in candidates]
+plan = schedule(rows, capacity, occupied, retrying=timer_ids)
+```
+
+Use one stable key per issue across all inputs. Entries must already be
+validated. Include active, retained, submitted and retrying work in
+`reserved_ids`. Include the last complete scopes for unreadable owners
+in `last_scopes`. Save `carry` with the private snapshot and pass it as
+`last_carry` on the next poll. An owner whose scope changes keeps its
+previous reservations until explicit reconciliation. Missing data alone
+cannot establish release. Supply only approved candidates to `schedule`
+and keep submitted or otherwise held work ineligible. A reservation never
+confers permission to dispatch.
 
 Run `python3 -m unittest discover -s tools -p test_queue_discovery.py` to
 exercise priority, exclusions, overlap, stale reviews and path constraints.

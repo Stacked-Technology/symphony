@@ -97,17 +97,18 @@ defmodule SymphonyElixir.Linear.Archiver do
     gql = fn query, vars -> request.(query, vars, %{tracker | api_key: token}) end
 
     with true <- is_binary(token) and token != "",
-         {:ok, ids} <- candidates(list_reader(gql, tracker), project, cutoff, nil, %{}, MapSet.new()) do
-      archive_candidates(ids, gql, tracker, cutoff)
+         {:ok, {ids, valid?}} <- candidates(list_reader(gql, tracker), project, cutoff, nil, %{}, {MapSet.new(), true}) do
+      {archived, result} = archive_candidates(ids, gql, tracker, cutoff)
+      finish_poll(tracker, now, result, if(valid?, do: MapSet.size(ids)), archived)
     else
-      false -> {:error, :missing_token}
-      {:error, _} = error -> error
+      false -> finish_poll(tracker, now, {:error, :missing_token})
+      {:error, _} = error -> finish_poll(tracker, now, error)
     end
   end
 
-  def sweep(%{kind: "linear", archive_after_minutes: minutes}, _key, _now, _request)
+  def sweep(%{kind: "linear", archive_after_minutes: minutes} = tracker, _key, now, _request)
       when is_integer(minutes) and minutes > 0,
-      do: {:error, :unsupported_scope}
+      do: finish_poll(tracker, now, {:error, :unsupported_scope})
 
   def sweep(_tracker, _key, _now, _request), do: :ok
 
@@ -121,8 +122,8 @@ defmodule SymphonyElixir.Linear.Archiver do
          true <- no_errors?(result) do
       ids =
         Enum.reduce(nodes, ids, fn
-          %{"id" => id}, acc when is_binary(id) -> MapSet.put(acc, id)
-          _, acc -> acc
+          %{"id" => id}, {set, valid?} when is_binary(id) and id != "" -> {MapSet.put(set, id), valid?}
+          _, {set, _} -> {set, false}
         end)
 
       next_page(info, gql, project, cutoff, seen, ids)
@@ -160,7 +161,59 @@ defmodule SymphonyElixir.Linear.Archiver do
       end)
 
     if count > 0, do: Logger.info("Archived #{count} terminal Linear issues")
+    {count, result}
+  end
+
+  # A separate, replaceable observation. It cannot authorize an archive or
+  # substitute for a durable per-issue interval.
+  defp finish_poll(tracker, now, result, candidates \\ nil, archived \\ 0)
+
+  defp finish_poll(%{archive_done_state_id: state, time_dir: dir}, now, result, candidates, archived)
+       when is_binary(state) and state != "" and is_binary(dir) and dir != "" do
+    status =
+      case {result, candidates} do
+        {:ok, 0} -> "verified_empty"
+        {:ok, n} when is_integer(n) -> "checked"
+        _ -> "failed"
+      end
+
+    data = Jason.encode!(%{checked_at: DateTime.to_iso8601(now), status: status, candidate_count: candidates, archived_count: archived})
+    _ = publish_poll(Path.expand(dir, Path.dirname(SymphonyElixir.Workflow.workflow_file_path())), data)
     result
+  end
+
+  defp finish_poll(_, _, result, _, _), do: result
+
+  defp publish_poll(dir, data) do
+    path = Path.join(dir, ".archive-poll")
+    temp = path <> "." <> Base.url_encode64(:crypto.strong_rand_bytes(12), padding: false)
+
+    with true <- real_directory?(dir),
+         {:ok, %File.Stat{mode: mode, uid: owner}} when Bitwise.band(mode, 0o777) == 0o700 <- File.lstat(dir),
+         true <- replaceable?(path, owner),
+         :ok <- File.write(temp, "", [:exclusive]) do
+      try do
+        with :ok <- File.chmod(temp, 0o600),
+             :ok <- File.write(temp, data, [:sync]),
+             :ok <- File.rename(temp, path),
+             do: WorkTime.sync_directory(dir)
+      after
+        File.rm(temp)
+      end
+    end
+  end
+
+  defp real_directory?(path) do
+    parent = Path.dirname(path)
+    (parent == path or real_directory?(parent)) and match?({:ok, %File.Stat{type: :directory}}, File.lstat(path))
+  end
+
+  defp replaceable?(path, owner) do
+    case File.lstat(path) do
+      {:error, :enoent} -> true
+      {:ok, %File.Stat{type: :regular, links: 1, uid: ^owner, mode: mode}} -> Bitwise.band(mode, 0o777) == 0o600
+      _ -> false
+    end
   end
 
   defp check_and_archive(gql, id, tracker, cutoff) do

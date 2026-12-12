@@ -15,7 +15,8 @@ Within a priority, fast work sorts ahead of older unlabelled work. Higher
 priority still wins. The fast flag cannot override holds or dependencies.
 Use `hold` for a submitted change, approval, pending release, incomplete
 discovery or external owner. An unclassified item cannot fill a vacancy.
-Use current Todo or verified resumable claims first. Promote only returned
+Use [direct discovery scopes](queue-discovery.md#dispatch-and-recovery)
+for current Todo and verified resumable claims first. Promote only returned
 Backlog IDs after rereading project, ID, revision, state, labels, assignee and
 dependencies. Reconcile uncertain writes before retrying. A retry for one
 issue cannot authorize promotions.
@@ -154,6 +155,19 @@ single operator resolution without deleting the earlier intent or resetting
 the repair count. Keep unreviewed or changed requests on hold.
 
 ## Completion evidence
+
+Establish the complete set of intended PRs first. Call `verified_pull_set`
+with the owner’s `expected` pins and separate provider-verified `proofs`.
+Each pin identifies a branch, optionally a PR number and reviewed changeset.
+One `{"batch": true}` entry can discover a remaining verified batch. Bind
+that member independently to this issue and its intake record. Each proof
+must include the PR number, source branch, head, base, exact member and
+merge revision. A batch branch must match its admitted head. An explicitly
+empty `accepted_merges` list blocks completion. Otherwise a supplied list
+must identify every verified merge exactly. When the scope includes closing
+superseded PRs, pass both the required numbers in `covered` and independently
+verified dispositions in `cleaned`. Each closure needs evidence of obsolete
+or preserved work. The helper never closes a PR or verifies provider data.
 
 Pass `eligible_done` an issue ID, repository, current interval and digest of
 the acceptance scope. A trusted reviewer binds each criterion to evidence
