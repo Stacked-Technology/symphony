@@ -28,6 +28,53 @@ class RepairTest(unittest.TestCase):
             dict(jobs=list(jobs), total_count=kwargs.get("total", len(jobs))),
             kwargs.get("members", [self.member]), self.rules, summaries={("gate", "compile")})
 
+    def test_reviewed_change_requires_live_exact_finding_and_changed_paths(self):
+        posted = dict(self.posted, base="b"*40)
+        receipt = dict(issue="EX-1", base=posted["base"], head=posted["head"], tree="c"*40)
+        review = dict(self.context, **{k: receipt[k] for k in ("base", "tree", "head")},
+                      verified=True, paths=["lib/test file"], finding="audit-1",
+                      criteria="Exercise the retry after the first successful write.")
+
+        def git(*args):
+            return {"merge-base": posted["base"], "rev-parse": receipt["tree"],
+                    "diff": "lib/test file\0other\0"}[args[0]]
+
+        options = dict(repository="org/repo", stage="next", interval="t",
+                       approved_paths={"lib/test file", "unchanged"}, git=git)
+
+        def plan(finding, **kwargs):
+            return policy.review_repair(posted, receipt, finding, **{**options, **kwargs})
+
+        repair = plan(review)
+        self.assertEqual(repair["member"], posted["head"])
+        self.assertNotIn("run_id", repair)
+        self.assertEqual(policy.failure_action(repair, 0), "repair")
+        self.assertIsNone(policy.claim_repair(posted, repair, self.claim, **self.context))
+        current = dict(self.context, current_review=review)
+        claimed = policy.claim_repair(posted, repair, self.claim, **current)
+        self.assertEqual(claimed["repair_count"], 1)
+        self.assertIsNone(policy.claim_repair(posted, repair, claimed, **current))
+        for change in (dict(verified=False), dict(tracker_id="other"), dict(issue="EX-2"),
+                       dict(repository="other"), dict(stage="other"), dict(interval="other"),
+                       dict(head="a"*40), dict(tree="e"*40), dict(base="f"*40), dict(finding=" "),
+                       dict(paths=["unchanged"]), dict(paths=["other"]), dict(paths=["../file"]),
+                       dict(paths=[]), dict(criteria=" ")):
+            stale = dict(review, **change)
+            self.assertIsNone(plan(stale))
+            self.assertIsNone(policy.claim_repair(posted, repair, self.claim, current_review=stale, **self.context))
+        self.assertIsNone(plan(review, git=lambda *args: "wrong tree"))
+        self.assertIsNone(plan(review, git=lambda *args: "lib/test file" if args[0] == "diff" else git(*args)))
+        self.assertIsNone(policy.review_repair(posted, dict(receipt, issue="EX-2"), review, **options))
+        with tempfile.TemporaryDirectory() as directory:
+            sent = []
+            dispatch = lambda action, item: sent.append(item["head"])
+            self.assertEqual(policy.act_once(directory, repair, 0, dispatch), "repair")
+            other = plan(dict(review, finding="audit-2"))
+            self.assertEqual(policy.act_once(directory, other, 0, dispatch), "reconcile")
+            self.assertEqual(sent, [posted["head"]])
+        review["paths"].append("other")
+        self.assertIsNone(policy.claim_repair(posted, repair, self.claim, **current))
+
     def test_exact_failed_step_and_unique_owner(self):
         members = [self.member, dict(issue="EX-2", head="f"*40, paths=["docs/page"])]
         gate = dict(self.job, id=35, name="gate")
