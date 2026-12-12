@@ -37,6 +37,7 @@ e2e:
 	SYMPHONY_RUN_LIVE_E2E=1 $(MIX) test test/symphony_elixir/live_e2e_test.exs
 
 ci:
+	python3 -B -m unittest discover -s ../tools
 	$(MAKE) setup
 	$(MAKE) build
 	$(MAKE) fmt-check
