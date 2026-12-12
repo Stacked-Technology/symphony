@@ -10,7 +10,9 @@ policy, mutable receipts and deployments outside the source tree.
 On each full poll, union active sessions with all held worker locks. Call
 `schedule(items, capacity, occupied)` using stable provider IDs. Supply a
 reviewed work group for shared files or resources, a positive actionable
-decision, dependency readback, priority, urgent fast flag and creation time.
+decision, dependency readback, priority, fast flag and creation time.
+Within a priority, fast work sorts ahead of older unlabelled work. Higher
+priority still wins. The fast flag cannot override holds or dependencies.
 Use `hold` for a submitted change, approval, pending release, incomplete
 discovery or external owner. An unclassified item cannot fill a vacancy.
 Use current Todo or verified resumable claims first. Promote only returned
@@ -115,3 +117,27 @@ receipts. Check the issue again before changing state. Keep ambiguous
 historical matches open. Never derive acceptance from a title or worker text.
 
 Run `python3 -m unittest discover -s tools` and `make -C elixir all`.
+
+
+## Changes requested before CI
+
+Use `review_repair` when an independent reviewer finds a defect on a
+submitted member. The adapter must authenticate an actionable request
+for changes, bind it to the issue ID, claim interval, repository, stage,
+base, head and tree, and supply the finding ID, requested paths and
+acceptance criteria. Keep the original review private. Never derive it
+from a worker report, PR title, untrusted comment or a successful check.
+
+Pass a trusted Git reader that preserves NUL separators and raises on
+failure. Every requested file must occur in the submitted diff and in
+the operator's path allowlist. Recheck that the issue is still eligible,
+the source is unmerged and no admission or worker owns it. Persist the
+request with `act_once` and supply an independent, current read of the
+authenticated record as `current_review` to `submission_hold` and
+`claim_repair`. Withdrawal, changed evidence or a conflicting owner
+stops dispatch. Reconcile an existing intent before retrying.
+
+A review repair shares the per-source reservation and per-claim limit
+with other repairs. Retain the original member, validate the correction
+and submit it to normal protected admission. Review evidence cannot
+substitute for a CI attempt, acceptance evidence or release authorization.

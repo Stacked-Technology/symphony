@@ -4,6 +4,7 @@ No credentials, subprocesses or network. Callers recheck live sources before
 writes, keep mutable observations out of the journal and serialize each poll.
 """
 
+from copy import deepcopy
 import hashlib
 import json
 import os
@@ -19,7 +20,7 @@ def digest(value):
 def rank(item):
     priority = item.get("priority")
     priority = priority if priority in (1, 2, 3, 4) else 5
-    fast = priority == 1 and item.get("fast") is True
+    fast = item.get("fast") is True
     return priority, not fast, item.get("created") or "~", item["id"]
 
 
@@ -76,6 +77,8 @@ def independent_batches(entries, limit):
 
 def failure_action(failure, now, delays=(60, 300)):
     """Return the next eligible action for an exact authenticated failure."""
+    if failure.get("kind") == "review":
+        return "repair" if _verified_review(failure) else "unverified"
     if failure.get("kind") == "conflict":
         return "repair" if _verified_conflict(failure) else "unverified"
     if failure.get("verified") is not True or not all(failure.get(k) for k in
@@ -237,6 +240,47 @@ def _valid_paths(paths):
             and len(paths) == len(set(paths)))
 
 
+def _verified_review(repair):
+    review = repair.get("review")
+    if not isinstance(review, dict):
+        return False
+    return (repair.get("kind") == "review" and repair.get("verified") is True
+            and repair.get("lineage_verified") is True and review.get("verified") is True
+            and all(_sha(repair.get(k)) for k in ("head", "source_base", "source_tree"))
+            and repair["head"] == repair.get("source") == repair.get("member") != repair["source_base"]
+            and all(repair.get(k) and repair[k] == review.get(k) for k in
+                    ("repository", "stage", "issue", "tracker_id", "interval", "head", "criteria"))
+            and review.get("base") == repair["source_base"] and review.get("tree") == repair["source_tree"]
+            and isinstance(review.get("finding"), str) and bool(review["finding"].strip())
+            and isinstance(review["criteria"], str) and bool(review["criteria"].strip())
+            and _valid_paths(review.get("paths")))
+
+
+def review_repair(submission, arrival, review, *, repository, stage, interval, approved_paths, git):
+    """Return one scoped repair for an independently authenticated change request.
+
+    The trusted adapter owns the review, path allowlist and Git object store.
+    A worker report or general review comment cannot supply that authority.
+    """
+    if (not submission or submission.get("state") != "submitted" or not arrival
+            or not isinstance(review, dict) or not approved_paths):
+        return None
+    key, source, base = submission.get("issue"), submission.get("head"), submission.get("base")
+    tree = arrival.get("tree")
+    repair = dict(verified=True, lineage_verified=True, kind="review", issue=key,
+                  tracker_id=submission.get("id"), interval=interval, repository=repository,
+                  stage=stage, head=source, source=source, member=source, source_base=base,
+                  source_tree=tree, criteria=review.get("criteria"), review=deepcopy(review))
+    if (not _verified_review(repair) or not set(review["paths"]).issubset(approved_paths)
+            or arrival != {"issue": key, "base": base, "head": source, "tree": tree}
+            or git("rev-parse", source + "^{tree}") != tree or git("merge-base", base, source) != base):
+        return None
+    changed = git("diff", "--no-ext-diff", "--no-renames", "--name-only", "-z", base, source)
+    if not changed.endswith("\0") or not set(review["paths"]).issubset(changed[:-1].split("\0")):
+        return None
+    return repair
+
+
 def _verified_conflict(repair):
     return (repair.get("kind") == "conflict" and repair.get("verified") is True
             and repair.get("lineage_verified") is True
@@ -259,7 +303,7 @@ def _verified_attempt(repair, repository, stage):
 
 
 def submission_hold(submission, repair, claim, *, repository, stage, issue, tracker_id, interval,
-                    current_base=None):
+                    current_base=None, current_review=None):
     """Lift only the submission hold for a verified repair of the same claim.
 
     Other holds, live leases, dependencies and overlap checks still apply.
@@ -286,6 +330,11 @@ def submission_hold(submission, repair, claim, *, repository, stage, issue, trac
             return "unverified repair"
         if current_base != repair["target_base"]:
             return "conflict base changed"
+    elif repair.get("kind") == "review":
+        if not _verified_review(repair) or repair["source_base"] != submission.get("base"):
+            return "unverified repair"
+        if repair["review"] != current_review:
+            return "review changed"
     elif not _verified_attempt(repair, repository, stage):
         return "unverified repair"
     if claim.get("repair_claim") == repair["head"]:

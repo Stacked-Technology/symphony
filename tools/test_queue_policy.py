@@ -11,6 +11,11 @@ def row(key, state="todo", **extra):
 
 
 class QueueTest(unittest.TestCase):
+    def test_fast_breaks_ties_without_overtaking_a_higher_priority(self):
+        items = [row("first", priority=2), row("later", priority=2, fast=True),
+                 row("urgent", priority=1), row("blocked", priority=1, fast=True, dependencies_clear=False)]
+        self.assertEqual(policy.schedule(items, 3, [])["start"], ["urgent", "later", "first"])
+
     def test_recovery_and_fill_only_the_shortfall(self):
         work = [row("live", "resume"), row("stale", "resume"), row("review", hold="review"),
                 row("waiting", dependencies_clear=False), row("overlap", group="live"),
