@@ -76,6 +76,8 @@ def independent_batches(entries, limit):
 
 def failure_action(failure, now, delays=(60, 300)):
     """Return the next eligible action for an exact authenticated failure."""
+    if failure.get("kind") == "conflict":
+        return "repair" if _verified_conflict(failure) else "unverified"
     if failure.get("verified") is not True or not all(failure.get(k) for k in
             ("repository", "head", "run_id", "attempt", "stage", "kind")):
         return "unverified"
@@ -194,7 +196,70 @@ def verified_refresh(issue, base, member, source, git, arrival, excluded):
     return False
 
 
-def submission_hold(submission, repair, claim, *, repository, stage, issue, tracker_id, interval):
+def conflict_repair(submission, arrival, target_base, *, repository, stage, interval,
+                    approved_paths, criteria, git, probe):
+    """Diagnose a conflict before a batch or CI run exists.
+
+    The adapter authenticates both receipts and the current protected ref.
+    git raises on error. probe returns (exit status, unmodified stdout).
+    Never use a conflict tree as a candidate or a worker starting point.
+    """
+    key, tracker_id = submission.get("issue"), submission.get("id")
+    source, base = submission.get("head"), submission.get("base")
+    if (not all((key, tracker_id, repository, stage, interval)) or submission.get("state") != "submitted"
+            or not all(map(_sha, (source, base, target_base))) or base == target_base
+            or not isinstance(criteria, str) or not criteria.strip() or not approved_paths):
+        return None
+    tree = git("rev-parse", source + "^{tree}")
+    if not _sha(tree) or arrival != {"issue": key, "base": base, "head": source, "tree": tree}:
+        return None
+    if (git("merge-base", base, source) != base or git("merge-base", base, target_base) != base
+            or git("merge-base", target_base, source) in (target_base, source)):
+        return None
+    code, output = probe("merge-tree", "--write-tree", "--name-only", "--no-messages",
+                         "-z", target_base, source)
+    if type(code) is not int or code != 1 or not output.endswith("\0"):
+        return None
+    conflict_tree, *paths = output[:-1].split("\0")
+    if (not _sha(conflict_tree) or not _valid_paths(paths)
+            or not set(paths).issubset(approved_paths)):
+        return None
+    return dict(verified=True, lineage_verified=True, kind="conflict", issue=key,
+                tracker_id=tracker_id, interval=interval, repository=repository, stage=stage,
+                head=source, member=source, source=source, source_base=base, source_tree=tree,
+                target_base=target_base, conflicts=sorted(paths), criteria=criteria)
+
+
+def _valid_paths(paths):
+    return (isinstance(paths, list) and 0 < len(paths) <= 128
+            and all(isinstance(p, str) and p.isprintable() and len(p) <= 1024
+                    and all(part not in ("", ".", "..") for part in p.split("/")) for p in paths)
+            and len(paths) == len(set(paths)))
+
+
+def _verified_conflict(repair):
+    return (repair.get("kind") == "conflict" and repair.get("verified") is True
+            and repair.get("lineage_verified") is True
+            and all(_sha(repair.get(k)) for k in ("head", "source_base", "source_tree", "target_base"))
+            and repair["head"] == repair.get("source") == repair.get("member")
+            and repair["source_base"] != repair["target_base"]
+            and all(repair.get(k) for k in ("issue", "tracker_id", "repository", "stage", "interval"))
+            and _valid_paths(repair.get("conflicts"))
+            and isinstance(repair.get("criteria"), str) and bool(repair["criteria"].strip()))
+
+
+def _verified_attempt(repair, repository, stage):
+    candidate = repair.get("candidate") or {}
+    return (repair.get("kind") == "code" and candidate.get("repository") == repository
+            and candidate.get("target") == stage and candidate.get("head") == repair.get("head")
+            and _positive(candidate.get("number"))
+            and all(_sha(candidate.get(k)) for k in ("head", "tree", "base"))
+            and all(_positive(repair.get(k)) for k in ("run_id", "attempt", "job_id"))
+            and failure_action(repair, 0) == "repair")
+
+
+def submission_hold(submission, repair, claim, *, repository, stage, issue, tracker_id, interval,
+                    current_base=None):
     """Lift only the submission hold for a verified repair of the same claim.
 
     Other holds, live leases, dependencies and overlap checks still apply.
@@ -207,20 +272,21 @@ def submission_hold(submission, repair, claim, *, repository, stage, issue, trac
         return submission.get("state") or "incomplete submission"
     if repair.get("source") != submission.get("head"):
         return "submitted"
-    candidate = repair.get("candidate") or {}
     if (not interval or not repository or not stage or not claim
             or claim.get("identifier") != issue or not claim.get("confirmed_at")
             or (claim.get("progress_started_at") or claim.get("state_started_at")) != interval
             or repair.get("interval") != interval or repair.get("tracker_id") != tracker_id
             or repair.get("issue") != issue or repair.get("repository") != repository
             or repair.get("stage") != stage or repair.get("lineage_verified") is not True
-            or candidate.get("repository") != repository or candidate.get("target") != stage
-            or candidate.get("head") != repair.get("head") or not _positive(candidate.get("number"))
-            or not all(_sha(candidate.get(k)) for k in ("head", "tree", "base"))
             or not all(_sha(repair.get(k)) for k in ("source", "member"))
-            or not all(_positive(repair.get(k)) for k in ("run_id", "attempt", "job_id"))
-            or not isinstance(repair.get("criteria"), str) or not repair["criteria"].strip()
-            or repair.get("kind") != "code" or failure_action(repair, 0) != "repair"):
+            or not isinstance(repair.get("criteria"), str) or not repair["criteria"].strip()):
+        return "unverified repair"
+    if repair.get("kind") == "conflict":
+        if not _verified_conflict(repair) or repair["source_base"] != submission.get("base"):
+            return "unverified repair"
+        if current_base != repair["target_base"]:
+            return "conflict base changed"
+    elif not _verified_attempt(repair, repository, stage):
         return "unverified repair"
     if claim.get("repair_claim") == repair["head"]:
         return "repair already dispatched"
@@ -228,6 +294,24 @@ def submission_hold(submission, repair, claim, *, repository, stage, issue, trac
     if type(count) is not int or not 0 <= count < 2:
         return "repair limit reached"
     return None
+
+
+def resolved_blocker(submission, repair, claim, decision, workflow_digest, **context):
+    """Bind an operator clearance to one stopped claim and unchanged instructions.
+
+    Only the operator can attest that the worker exited, the workspace was
+    preserved and the blocker was resolved. Check the worker lease separately.
+    """
+    if (not decision or not claim or not isinstance(workflow_digest, str)
+            or not re.fullmatch("[0-9a-f]{64}", workflow_digest)
+            or not decision.get("blocker_id") or not repair
+            or decision.get("issue") != context["issue"] or decision.get("id") != context["tracker_id"]
+            or decision.get("workflow") != workflow_digest
+            or decision.get("claim") != digest(claim) or decision.get("request") != digest(repair)
+            or claim.get("continued_after") == decision["blocker_id"]
+            or submission_hold(submission, repair, claim, **context) != "repair already dispatched"):
+        return None
+    return decision["blocker_id"]
 
 
 def claim_repair(submission, repair, claim, **context):

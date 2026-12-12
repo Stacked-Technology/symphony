@@ -71,6 +71,83 @@ class RepairTest(unittest.TestCase):
         self.assertTrue(policy.submission_hold(None, repair, self.claim, **self.context))
         self.assertIsNone(policy.submission_hold(None, None, self.claim, **self.context))
 
+    def test_one_resolution_for_exact_claim_and_prompt(self):
+        task = dict(self.resolve(self.job), source=self.posted["head"], tracker_id="id",
+                    interval="t", lineage_verified=True)
+        claim = policy.claim_repair(self.posted, task, self.claim, **self.context)
+        workflow = policy.digest("reviewed prompt")
+        decision = dict(issue="EX-1", id="id", blocker_id="stop", claim=policy.digest(claim),
+                        request=policy.digest(task), workflow=workflow)
+
+        def check(record=decision, current=claim, order=task, submission=self.posted):
+            return policy.resolved_blocker(submission, order, current, record, workflow, **self.context)
+
+        self.assertEqual(check(), "stop")
+        self.assertIsNone(check(dict(decision, workflow=policy.digest("other"))))
+        self.assertIsNone(check(current=dict(claim, continued_after="stop")))
+        self.assertIsNone(check(order=dict(task, criteria="changed")))
+        self.assertIsNone(check(submission=dict(self.posted, head="0"*40)))
+        self.assertIsNone(check(dict(decision, claim=policy.digest(self.claim)), current=self.claim))
+
+    def test_conflicts_before_publication_are_bound_to_a_moving_target(self):
+        with tempfile.TemporaryDirectory() as directory:
+            def command(*args):
+                return subprocess.run(
+                    ["git", "-c", "user.name=Example", "-c", "user.email=test@example.invalid",
+                     "-c", "core.hooksPath=/dev/null", *args], cwd=directory,
+                    capture_output=True, text=True,
+                    env=dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1"))
+
+            def git(*args):
+                result = command(*args)
+                result.check_returncode()
+                return result.stdout.strip()
+
+            def probe(*args):
+                result = command(*args)
+                return result.returncode, result.stdout
+
+            def change(text):
+                Path(directory, "shared file").write_text(text)
+                git("add", "shared file")
+                git("commit", "-qm", text)
+                return git("rev-parse", "HEAD")
+
+            git("init", "-q")
+            base = change("original")
+            source = change("implementation")
+            git("checkout", "-q", "--detach", base)
+            target = change("integration")
+            posted = dict(self.posted, head=source, base=base)
+            receipt = dict(issue="EX-1", head=source, tree=git("rev-parse", source + "^{tree}"), base=base)
+            options = dict(repository="org/repo", stage="next", interval="t", criteria="Resolve and test",
+                           git=git, probe=probe, approved_paths={"shared file"})
+
+            def plan(**changes):
+                return policy.conflict_repair(posted, receipt, target, **{**options, **changes})
+
+            conflict = plan()
+            self.assertEqual(conflict["conflicts"], ["shared file"])
+            self.assertNotIn("run_id", conflict)
+            self.assertIsNone(plan(approved_paths={"different"}))
+            self.assertIsNone(policy.conflict_repair(posted, dict(receipt, tree="0"*40), target, **options))
+            for status, raw in [(0, "a"*40 + "\0"), (128, "error"), (1, "broken"),
+                                (1, "a"*40 + "\0../path\0"), (1, "a"*40 + "\0shared file")]:
+                self.assertIsNone(plan(probe=lambda *args: (status, raw)))
+            self.assertIsNone(policy.claim_repair(posted, conflict, self.claim, **self.context))
+            options = dict(self.context, current_base=target)
+            first = policy.claim_repair(posted, conflict, self.claim, **options)
+            self.assertEqual(first["repair_claim"], source)
+            self.assertIsNone(policy.claim_repair(posted, conflict, first, **options))
+            self.assertIsNone(policy.claim_repair(dict(posted, base="a"*40), conflict, self.claim, **options))
+            self.assertIsNone(policy.claim_repair(posted, dict(conflict, target_base="b"*40), self.claim, **options))
+            self.assertEqual(policy.failure_action(dict(conflict, verified=False), 0), "unverified")
+            calls = []
+            self.assertEqual(policy.act_once(Path(directory)/"log", conflict, 0, lambda a, v: calls.append(a)), "repair")
+            self.assertEqual(policy.act_once(Path(directory)/"log", dict(conflict, target_base="c"*40),
+                                             0, lambda a, v: calls.append(a)), "reconcile")
+            self.assertEqual(calls, ["repair"])
+
     def test_refresh_requires_recorded_parents_and_exact_trees(self):
         with tempfile.TemporaryDirectory() as directory:
             def git(*args):
