@@ -78,6 +78,32 @@ excluded change needs an owner decision.
    parent and pass normal intake, review, CI and protected admission.
    Never count repair dispatch as acceptance or release evidence.
 
+## Before a pull request exists
+
+For a submitted change that cannot refresh onto the current target, call
+`conflict_repair` with the exact arrival receipt, current target revision
+and operator-approved paths. Use a trusted object store. The Git probe
+must return a real merge conflict with a complete list of paths. A clean
+merge, command failure, unreviewed file or divergent base cannot trigger
+a repair. Preserve the original checkout and conflict evidence. Never
+publish the tree Git emits for a conflicted merge.
+
+Reserve the repair using `act_once`. Its identity is the submitted source.
+Advancing the target cannot spend another worker on that source. Supply
+`current_base` to both `submission_hold` and `claim_repair`. If the
+target moves before dispatch, recompute the conflict and reconcile the
+existing intent. Keep the previous submission until a verified replacement
+descends from it. Apply the ordinary admission and release policy.
+
+If a claimed repair stops for an operator question, first verify the
+worker has exited and its workspace is preserved. A trusted decision
+must carry the exact blocker ID, issue and tracker IDs, claim and request
+digests, and the SHA-256 of the reviewed workflow. Use `resolved_blocker`
+during selection and under the lease. Persist the returned blocker ID
+as `continued_after` on the same claim before continuing. This records a
+single operator resolution without deleting the earlier intent or resetting
+the repair count. Keep unreviewed or changed requests on hold.
+
 ## Completion evidence
 
 Pass `eligible_done` an issue ID, repository, current interval and digest of
