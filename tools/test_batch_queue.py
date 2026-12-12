@@ -58,6 +58,14 @@ class QueueTest(unittest.TestCase):
         self.assertEqual(["held", "overlap", "overlap", "passed"], [r["state"] for r in output["rows"]])
         self.assertEqual(["T-4"], self.calls)
 
+    def test_reserved_file_and_directory_conflicts_in_both_directions(self):
+        parked = [plan(10, "pkg/util/leaf.py"), plan(11, "docs")]
+        work = [plan(1, "pkg/util"), plan(2, "docs/guide"), plan(3, "pkg/utils")]
+        result = self.tick(reserved=parked, plans=work)
+        self.assertEqual(["overlap", "overlap", "passed"], [r["state"] for r in result["rows"]])
+        self.assertEqual(work[2], result["selected"])
+        self.assertEqual(["T-3"], self.calls)
+
     def test_corrupt_receipt_skips_only_its_owner(self):
         record = self.tick()["rows"][0]
         (self.root / (record["key"] + ".json")).write_text('{"state":"passed"}')

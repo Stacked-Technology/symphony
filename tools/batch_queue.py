@@ -142,12 +142,12 @@ def advance(directory, *, repository, target, base, validator, plans, reserved, 
     report = dict(binding=binding, rows=[], selected=[])
     with _lock(root / (_digest([repository, target]) + ".lock")):
         keys, used = set(), set()
-        parents = _parents(used)
         work = []
         for group in reserved:
             additional, paths = _footprint(group)
             keys.update(additional)
             used.update(paths)
+        parents = _parents(used)
         for plan in plans:
             additional, paths = _footprint(plan)
             row = dict(issues=[i["id"] for i in plan], commits=[i["commit"] for i in plan])
