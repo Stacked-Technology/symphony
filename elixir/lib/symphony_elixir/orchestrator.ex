@@ -854,9 +854,11 @@ defmodule SymphonyElixir.Orchestrator do
     next = classify_dispatch_status(state, attempted?, started?)
 
     if state.dispatch_status != next and next != :working do
+      scope = if next == :operator_hold, do: " hold_scope=issue", else: ""
+
       message =
         "Worker dispatch status: #{next} running=#{map_size(state.running)} " <>
-          "held=#{map_size(state.blocked)} retrying=#{map_size(state.retry_attempts)}"
+          "held=#{map_size(state.blocked)} retrying=#{map_size(state.retry_attempts)}#{scope}"
 
       if next == :eligible_not_dispatched, do: Logger.warning(message), else: Logger.info(message)
     end
@@ -1476,7 +1478,9 @@ defmodule SymphonyElixir.Orchestrator do
       end)
 
     reason = if state.dispatch_status in [nil, :working], do: :awaiting_poll, else: state.dispatch_status
-    idle = List.duplicate(%{phase: :idle, reason: reason}, max(0, available_slots(state)))
+    slot = %{phase: :idle, reason: reason}
+    slot = if reason == :operator_hold, do: Map.put(slot, :hold_scope, :issue), else: slot
+    idle = List.duplicate(slot, available_slots(state))
     Enum.with_index(occupied ++ idle, fn slot, index -> Map.put(slot, :slot, index + 1) end)
   end
 

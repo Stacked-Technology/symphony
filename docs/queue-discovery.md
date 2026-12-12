@@ -13,6 +13,18 @@ an operator hold or an explicitly owned issue with a discovered entry. Reject
 an incomplete page set and keep the previous work safe. A retry for a single
 issue must not promote other work.
 
+A complete issue list can still contain partial nested connections. For
+GraphQL sources, use `complete_connections(issue, fields, read_next)` for
+labels and dependencies. Include `id`, `updatedAt` and the full issue
+projection outside these fields. Each connection provides `nodes` with stable
+IDs and `pageInfo` with `hasNextPage` and an `endCursor` for continuations.
+The trusted callback receives a field and cursor and returns the same issue
+projection with the requested page. Up to four additional reads are allowed
+per issue by default. Bound the cost across a full poll too, and rotate
+which issue gets the first read. Preserve owner reservations on errors.
+Defer the affected issue until all pages are complete on one revision.
+Recheck dependencies and labels before promotion or dispatch.
+
 Pass a normalized item to `classify`. The following inputs come from the
 tracker and the adapter's authority checks.
 

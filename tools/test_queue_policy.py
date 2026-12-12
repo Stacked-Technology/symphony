@@ -96,6 +96,50 @@ class QueueTest(unittest.TestCase):
             self.assertEqual(receipt["until"], 100 + wait)
         self.assertEqual(policy.readback_delay("two", receipt, 100)["until"], 130)
 
+    def test_unseen_urgent_todos_cannot_displace_confirmed_starts(self):
+        missing = [row(key, priority=1, awaiting_snapshot=True) for key in "abcd"]
+        ready = [row("later", priority=3), row("fast", priority=3, fast=True),
+                 row("urgent", priority=1), row("repair", "resume", priority=2)]
+        calls = []
+        def confirm(key):
+            calls.append(key)
+            return True
+
+        plan = policy.prepare_dispatch(missing + ready + [row("fill", "backlog")], 4, [],
+                                      readback=confirm,
+                                      promote=lambda _: self.fail("excess promotion"))
+        self.assertEqual(plan["start"], ["urgent", "repair", "fast", "later"])
+        self.assertEqual(calls, plan["start"])
+        for item in missing:
+            self.assertIn("readback", plan["waiting"][item["id"]])
+        restored = [dict(item, awaiting_snapshot=False) for item in missing]
+        self.assertEqual(policy.schedule(restored + ready, 4, [])["start"], list("abcd"))
+
+    def test_unseen_todo_preserves_only_higher_ranked_direct_conflicts(self):
+        unseen = row("missing", priority=1, fast=True, awaiting_snapshot=True, resources=["FILE/a"])
+        bridge = row("bridge", priority=1, awaiting_snapshot=True, resources=["file/a", "file/b"])
+        lower = row("conflict", priority=1, resources=["file/a"])
+        ready = [row(key, priority=2, resources=["file/" + key]) for key in "bcde"]
+        work = [unseen, bridge, lower] + ready
+        plan = policy.schedule(work, 4, [])
+        self.assertEqual(plan["start"], list("bcde"))
+        self.assertEqual(plan["waiting"]["conflict"], "overlap")
+        self.assertEqual(plan["waiting"]["bridge"], "overlap")
+        changed = [dict(unseen, priority=3), lower] + ready
+        self.assertEqual(policy.schedule(changed, 4, [])["start"], ["conflict","b","c","d"])
+
+    def test_unseen_todos_limit_only_independent_backlog_promotions(self):
+        missing = row("unseen", priority=1, awaiting_snapshot=True, resources=["files/part"])
+        items = [missing, dict(missing, id="also-unseen"), row("ready"), row("busy"),
+                 row("stale", "backlog", awaiting_snapshot=True),
+                 row("collision", "backlog", resources=["files/PART"]), row("other", "backlog")]
+        plan = policy.schedule(items, 4, ["busy"])
+        self.assertEqual(plan["start"], ["ready"])
+        self.assertEqual(plan["waiting"]["collision"], "overlap")
+        self.assertEqual(plan["promote"], ["other"])
+        self.assertFalse(policy.schedule(items, 3, ["busy"])["promote"])
+        self.assertEqual(policy.schedule(items, 3, ["busy"], retrying=["unseen"])["promote"], ["other"])
+
     def test_counts_require_current_unique_issue_process_and_runtime(self):
         worker = dict(issue="a", worker_pid=11, active_implementation=True)
         for conflict in (dict(issue="b"), dict(worker_pid=12), dict(issue=None, task="a", worker_pid=None)):

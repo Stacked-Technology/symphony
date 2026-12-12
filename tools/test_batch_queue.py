@@ -73,6 +73,30 @@ class QueueTest(unittest.TestCase):
         self.assertEqual("unverified", observed["rows"][0]["state"])
         self.assertEqual(self.next, observed["selected"])
 
+    def test_unavailable_input_reserves_paths_and_resources_only_with_full_proof(self):
+        item = dict(self.first[0], base=self.base, tree="4" * 40, resources=["schema"])
+
+        def reserve(source=item, authorized=True, paths=("alpha",)):
+            return queue.reserve_unavailable(
+                [source], base=self.base, authorized=lambda row: authorized,
+                paths=lambda rev, head: paths)
+
+        plans = [self.first, plan(3, "alpha/sub"), plan(4, "other", resources=["schema"]), self.next]
+        result = self.tick(plans=plans, reserved=reserve())
+        self.assertEqual(["overlap", "overlap", "overlap", "passed"], [r["state"] for r in result["rows"]])
+        self.assertEqual(self.next, result["selected"])
+        self.assertEqual(["T-2"], self.calls)
+        self.assertNotIn("hold", item)
+        for overrides in (dict(source=dict(item, base="b" * 40)), dict(source=dict(item, tree="")),
+                          dict(authorized=False), dict(authorized=1), dict(paths=["alpha", "extra"])):
+            with self.assertRaises(ValueError):
+                reserve(**overrides)
+        def fail_store(*args):
+            raise OSError("retained store unavailable")
+
+        with self.assertRaises(OSError):
+            queue.reserve_unavailable([item], base=self.base, authorized=lambda row: True, paths=fail_store)
+
     def test_protected_resources_and_dependencies(self):
         held = plan(3, "p", resources=["schema"], hold="review")
         blocked = plan(4, "q", resources=["schema"])
@@ -159,6 +183,25 @@ class QueueTest(unittest.TestCase):
                     move=lambda row, **kw: attempts.append(row) or False)
                 self.assertEqual(active, result)
                 self.assertEqual([active] if current == "review" else [], attempts)
+
+    def test_revoked_lane_never_displaces_an_owner_or_blocks_an_authorized_resume(self):
+        active = {"status": "published"}
+        idle = {"status": "ready"}
+        waiting = [{"url": "revoked"}, {"url": "authorized"}]
+        moved = []
+
+        def poll(record, parked):
+            return queue.rotate_published(
+                record, parked, prepared=False,
+                observe=lambda row, parked: "resume" if parked else "review",
+                can_resume=lambda row: row["url"] == "authorized",
+                move=lambda row, **kw: moved.append(row) or True)
+
+        self.assertEqual(active, poll(active, waiting[:1]))
+        self.assertEqual(idle, poll(idle, waiting[:1]))
+        self.assertEqual([], moved)
+        self.assertEqual(waiting[1], poll(idle, waiting))
+        self.assertEqual([waiting[1]], moved)
 
     def test_held_journal_survives_restart_does_not_claim_unrelated_work(self):
         candidate = dict(head="c" * 40, base=self.base, tree="d" * 40, changesets=["1" * 40])

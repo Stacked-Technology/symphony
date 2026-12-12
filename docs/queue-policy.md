@@ -21,6 +21,16 @@ Backlog IDs after rereading project, ID, revision, state, labels, assignee and
 dependencies. Reconcile uncertain writes before retrying. A retry for one
 issue cannot authorize promotions.
 
+When discovery has a current Todo that the coordinator has yet to observe,
+set `awaiting_snapshot=True` for that poll. Continue to send genuine leases,
+retries and submission reservations separately. Visible Todo and repair work
+retain their normal priority order. A higher-ranked unseen Todo protects
+only its direct conflicts. An overlapping second reservation cannot spread
+that hold to unrelated work. Each independent unseen Todo accounts for
+at most one remaining vacancy before Backlog promotion. It cannot cause
+a worker launch or a readback callback. Remove the flag only on a new
+coordinator observation and apply the usual checks.
+
 On a full poll pass timer-owned IDs as `retrying=` alongside the observed
 items. Include their groups and direct `resources` even when a card is
 filtered out. A retry protects its scope while leaving the slot free. Pass
