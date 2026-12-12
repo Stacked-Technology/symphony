@@ -1,0 +1,117 @@
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Barrier
+import unittest
+
+import batch_queue as queue
+
+
+def plan(n, *paths, **flags):
+    return [dict(id=f"T-{n}", commit=f"{n:040x}", paths=list(paths), dependencies=[], **flags)]
+
+
+class QueueTest(unittest.TestCase):
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name).resolve()
+        self.base = "a" * 40
+        self.calls = []
+        self.first = plan(1, "alpha")
+        self.next = plan(2, "beta")
+        self.options = dict(repository="owner/repo", target="review", base=self.base,
+                            validator="v1", now=1000, plans=[self.first, self.next],
+                            reserved=[], current_base=lambda: self.base, prepare=self.prepare)
+
+    def prepare(self, base, items):
+        self.calls.append(items[0]["id"])
+        return dict(base=base, changesets=[row["commit"] for row in items], tree="e" * 40)
+
+    def tick(self, **overrides):
+        return queue.advance(self.root, **{**self.options, **overrides})
+
+    def test_concurrent_failure_independent_pass_overlap_and_landing(self):
+        rendezvous = Barrier(2, timeout=3)
+
+        def prepare(base, items):
+            rendezvous.wait()
+            proof = self.prepare(base, items)
+            return proof if items == self.next else None
+
+        plans = [self.first, plan(3, "alpha/nested"), self.next]
+        result = self.tick(prepare=prepare, plans=plans)
+        self.assertEqual(["failed", "overlap", "passed"], [r["state"] for r in result["rows"]])
+        self.assertEqual(self.next, result["selected"])
+        self.assertEqual(self.next, self.tick(plans=plans)["selected"])
+        self.assertCountEqual(["T-1", "T-2"], self.calls)
+        self.base = "b" * 40
+        self.assertEqual([], self.tick(plans=plans)["selected"])
+        self.assertEqual(self.first, self.tick(base=self.base, plans=plans)["selected"])
+        self.assertEqual(4, len(self.calls))
+
+    def test_reversed_path_overlap_and_transitive_holds(self):
+        early = plan(1, "file/child", hold="approval")
+        middle = plan(2, "file", "elsewhere")
+        late = plan(3, "elsewhere")
+        output = self.tick(plans=[early, middle, late, plan(4, "file2")])
+        self.assertEqual(["held", "overlap", "overlap", "passed"], [r["state"] for r in output["rows"]])
+        self.assertEqual(["T-4"], self.calls)
+
+    def test_corrupt_receipt_skips_only_its_owner(self):
+        record = self.tick()["rows"][0]
+        (self.root / (record["key"] + ".json")).write_text('{"state":"passed"}')
+        observed = self.tick()
+        self.assertEqual("unverified", observed["rows"][0]["state"])
+        self.assertEqual(self.next, observed["selected"])
+
+    def test_protected_resources_and_dependencies(self):
+        held = plan(3, "p", resources=["schema"], hold="review")
+        blocked = plan(4, "q", resources=["schema"])
+        depends = plan(5, "r")
+        depends[0]["dependencies"] = ["T-3"]
+        result = self.tick(plans=[held, blocked, depends, self.next])
+        self.assertEqual(["held", "overlap", "held", "passed"], [r["state"] for r in result["rows"]])
+        self.assertEqual(["T-2"], self.calls)
+
+    def test_single_owner_and_bounded_backoff(self):
+        def failed(base, plan):
+            with self.assertRaises(BlockingIOError):
+                self.tick()
+            self.calls.append(plan)
+            raise TimeoutError()
+
+        states = [self.tick(plans=[self.first], now=t, prepare=failed)["rows"][0]["state"]
+                  for t in (1000, 1059, 1060, 1359, 1360, 3000)]
+        self.assertEqual(["backoff"] * 4 + ["exhausted"] * 2, states)
+        self.assertEqual([self.first] * 3, self.calls)
+
+    def test_refuse_receipt_for_another_revision(self):
+        def changed(base, plan):
+            return {**self.prepare(base, plan), "base": "c" * 40}
+
+        self.assertEqual([], self.tick(prepare=changed)["selected"])
+        self.assertEqual(self.first, self.tick(validator="v2")["selected"])
+
+    def test_held_journal_survives_restart_does_not_claim_unrelated_work(self):
+        candidate = dict(head="c" * 40, base=self.base, tree="d" * 40, changesets=["1" * 40])
+        record = dict(status="published", url="pr/1", intent={"candidate": candidate})
+        active = self.root / "active-delivery.json"
+        queue._save(active, record)
+
+        def move(park, allowed=True):
+            return queue.move_published(self.root, record, park=park, authorize=lambda current: allowed)
+
+        self.assertFalse(move(True, False))
+        self.assertTrue(move(True))
+        self.assertFalse(active.exists())
+        self.assertEqual(self.next, self.tick(reserved=[self.first])["selected"])
+        queue._save(active, {"status": "pending"})
+        self.assertFalse(move(False))
+        self.assertEqual({"status": "pending"}, json.loads(active.read_bytes()))
+        active.unlink()
+        self.assertTrue(move(False))
+        self.assertEqual(record, json.loads(active.read_bytes()))
+        with self.assertRaises(ValueError):
+            queue.move_published(self.root, {**record, "status": "pending"},
+                                 park=True, authorize=lambda _: True)

@@ -1,0 +1,280 @@
+"""Exercise the real coordinator tick with trusted, deterministic callbacks."""
+
+import json
+from pathlib import Path
+import runpy
+import tempfile
+import unittest
+
+from release_schedule import in_window, tick
+
+
+class Schedule(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.store = Path(temp.name) / "releases"
+        self.cfg = dict(enabled=True, repository="org/project", source="next", target="stable",
+                        interval_seconds=900)
+        self.snap = dict(integration="1" * 40, main="2" * 40, tree="3" * 40,
+                         count=2, contains_main=True, reviewed=True, held=False)
+        self.seen = dict(state="pending", pr=27)
+        self.reply = dict(pr=27, action="waiting for checks")
+        self.now = 180000
+        self.calls, self.handoffs = [], []
+
+    def capture(self):
+        self.calls.append("capture")
+        return self.snap.copy()
+
+    def advance(self, snap, action):
+        self.calls.append((action, snap["idempotency_key"]))
+        return self.reply.copy()
+
+    def observe(self, snap, pr):
+        self.calls.append(("observe", pr))
+        return self.seen.copy()
+
+    def investigate(self, payload):
+        self.handoffs.append(payload)
+        return "triage-record"
+
+    def tick(self, after=0, entry=tick, **kwargs):
+        callbacks = dict(capture=self.capture, advance=self.advance, observe=self.observe,
+                         handoff=self.investigate, decision=lambda s, r, p: "decision-" + r)
+        return entry(self.cfg, self.store, now=self.now + after, **{**callbacks, **kwargs})
+
+    def restart(self, after):
+        module = runpy.run_path(str(Path(__file__).with_name("release_schedule.py")))
+        return self.tick(after, module["tick"])
+
+    def merged(self):
+        self.seen.update(state="merged", merge="4" * 40, parents=[self.snap["main"], self.snap["integration"]],
+                         tree=self.snap["tree"])
+
+    def test_opt_in_window_and_no_work(self):
+        for enabled in (None, False, "true", 1):
+            self.cfg["enabled"] = enabled
+            self.assertEqual(self.tick(), {"action": "disabled"})
+        self.assertFalse(self.store.exists())
+        self.cfg.update(enabled=True, window={"start": "22:00", "end": "02:00"})
+        self.assertTrue(in_window(self.cfg, 22 * 3600))
+        self.assertTrue(in_window(self.cfg, 86400))
+        self.assertFalse(in_window(self.cfg, 2 * 3600))
+        self.assertFalse(in_window(dict(self.cfg, window={"start": "24:00"}), 86400))
+        self.assertEqual(self.tick()["action"], "outside window")
+        self.assertFalse(self.calls)
+        self.cfg.pop("window")
+        self.snap["count"] = 0
+        self.assertEqual(self.tick()["action"], "no changes")
+        self.snap["count"] = 1
+        self.assertEqual(self.restart(899)["action"], "not due")
+        self.snap["already_released"] = True
+        self.assertEqual(self.tick(900)["action"], "already released")
+        self.assertEqual(self.calls, ["capture", "capture"])
+
+    def test_single_lease_and_durable_publication_intent(self):
+        def partial(snap, action):
+            self.assertEqual(self.tick()["action"], "occupied")
+            self.assertEqual(action, "publish")
+            self.key = snap["idempotency_key"]
+            return {"action": "branch reserved"}
+
+        self.assertEqual(self.tick(advance=partial)["action"], "branch reserved")
+        self.assertEqual(self.restart(0)["action"], "duplicate")
+        self.assertEqual(self.restart(60)["pr"], 27)
+        self.assertEqual(self.calls[-1], ("reconcile", self.key))
+        self.assertEqual(self.restart(120)["pr"], 27)
+        self.assertEqual(self.calls[-3:], [("observe", 27), "capture", ("admit", self.key)])
+        self.snap["admitted"] = True
+        self.tick(180)
+        self.assertEqual(self.calls[-1], ("wait", self.key))
+        self.snap.update(checks=True, protection=True, review_current=True, tested_tree=True)
+        self.tick(240)
+        self.assertEqual(self.calls[-1], ("merge", self.key))
+        self.snap["review_current"] = False
+        self.tick(300)
+        self.assertEqual(self.calls[-1], ("wait", self.key))
+
+    def test_separate_merge_delivery_deduplication_and_new_work(self):
+        self.tick()
+        self.merged()
+        self.seen["decision"] = "missing-receipt"
+        self.assertEqual(self.restart(30)["decision"], "missing-receipt")
+        self.assertEqual(self.tick(60)["action"], "merged")
+        self.seen.update(state="delivered", delivery={"merge": "5" * 40, "verified": True})
+        self.assertEqual(self.tick(90)["action"], "verification mismatch")
+        self.seen["delivery"]["merge"] = self.seen["merge"]
+        self.assertEqual(self.restart(120)["action"], "delivered")
+        self.assertEqual(self.restart(900)["action"], "already released")
+        self.snap.update(integration="6" * 40, main=self.seen["merge"], tree="7" * 40)
+        self.assertEqual(self.tick(1799)["action"], "not due")
+        self.reply["pr"] = 28
+        self.assertEqual(self.tick(1800)["pr"], 28)
+        published = [k for a, k in (c for c in self.calls if isinstance(c, tuple)) if a == "publish"]
+        self.assertEqual(len(set(published)), 2)
+
+    def test_outside_window_only_observes_and_no_deployment_is_explicit(self):
+        self.tick()
+        self.cfg["window"] = {"start": "06:00", "end": "07:00"}
+        self.calls.clear()
+        self.assertEqual(self.tick(1)["action"], "outside window")
+        self.assertEqual(self.calls, [("observe", 27)])
+        self.merged()
+        self.seen["parents"].reverse()
+        self.assertEqual(self.tick(2)["action"], "verification mismatch")
+        self.merged()
+        self.seen["delivery"] = dict(merge=self.seen["merge"], applicable=False)
+        self.assertEqual(self.tick(3)["action"], "merged")
+        self.cfg.pop("window")
+        self.assertEqual(self.tick(900)["action"], "already released")
+
+    def test_held_or_stale_never_advances(self):
+        for count, update in enumerate(({"held": True}, {"held": None}, {"reviewed": False},
+                                        {"contains_main": False}, {"conflict": True}, {"excluded_changes": ["x"]})):
+            original = self.snap
+            self.snap = dict(original, **update)
+            result = self.tick(900 * count)
+            self.assertIn("decision", result)
+            self.assertEqual(self.calls.pop(), "capture")
+            self.snap = original
+        self.assertFalse(self.calls)
+        self.tick(5400)
+        self.snap["integration"] = "6" * 40
+        self.assertEqual(self.restart(6300)["action"], "stale")
+        self.assertEqual(self.calls[-2:], [("observe", 27), "capture"])
+        self.cfg.update(source="different")
+        self.assertEqual(self.tick(7200)["action"], "verification mismatch")
+
+    def test_revoked_ownership_blocks_even_an_approved_active_pr(self):
+        self.tick()
+        self.snap.update(owned=False, admitted=True, checks=True, protection=True, review_current=True,
+                         tested_tree=True, pr={"number": 27, "head": self.snap["integration"], "base": self.snap["main"]})
+        self.calls.clear()
+        self.assertEqual(self.restart(1)["action"], "release hold")
+        self.snap.pop("pr")
+        self.assertEqual(self.tick(2)["action"], "release hold")
+        self.snap["owned"] = True
+        self.seen["owned"] = False
+        self.assertEqual(self.tick(3)["action"], "release hold")
+        self.assertFalse([c for c in self.calls if isinstance(c, tuple) and c[0] != "observe"])
+        self.seen["owned"] = True
+        self.tick(4)
+        self.assertEqual(self.calls[-1][0], "merge")
+
+    def retirement(self):
+        return dict(state="retired", pr=27, verified=True, closed=True, merged=False, pending=False,
+                    occupied=False, base=self.snap["main"], head=self.snap["integration"], tree=self.snap["tree"],
+                    repository=self.cfg["repository"], source=self.cfg["source"], target=self.cfg["target"])
+
+    def test_verified_retirement_only_after_drift_and_never_republishes_old_work(self):
+        self.tick()
+        old = self.snap.copy()
+        self.seen = self.retirement()
+        self.assertEqual(self.tick(1)["action"], "stale")
+        self.snap.update(integration="6" * 40, tree="7" * 40, held=True)
+        self.assertEqual(self.tick(2)["action"], "release hold")
+        self.snap.update(held=False)
+        self.assertEqual(self.restart(3)["action"], "retired")
+        self.assertEqual(self.restart(4)["action"], "not due")
+        self.snap, new = old, self.snap
+        self.assertEqual(self.tick(900)["action"], "retired")
+        self.snap, self.reply["pr"] = new, 28
+        self.assertEqual(self.restart(1800)["pr"], 28)
+        self.assertEqual(self.calls[-1][0], "publish")
+
+    def test_retirement_requires_exact_authenticated_closure_and_no_pending_effects(self):
+        self.tick()
+        proof = self.retirement()
+        self.snap.update(integration="6" * 40, tree="7" * 40)
+        self.calls.clear()
+        for i, field in enumerate(("verified", "closed", "merged", "pending", "occupied", "repository",
+                                   "source", "target", "pr", "head", "base", "tree"), 1):
+            with self.subTest(field=field):
+                self.seen = dict(proof)
+                self.seen.pop(field)
+                self.assertEqual(self.tick(i)["action"], "verification mismatch")
+        for i, change in enumerate(({"pending": True}, {"merged": True}, {"verified": 1},
+                                    {"occupied": True}, {"head": self.snap["integration"]}), 100):
+            self.seen = dict(proof, **change)
+            self.assertEqual(self.tick(i)["action"], "verification mismatch")
+        self.seen = {"state": "held", "pr": 27, "clear": True}
+        self.assertEqual(self.restart(901)["action"], "release hold")
+        self.assertFalse([c for c in self.calls if isinstance(c, tuple) and c[0] != "observe"])
+
+    def test_same_head_different_pr_or_already_released_cannot_advance(self):
+        foreign = dict(number=901, head=self.snap["integration"], base=self.snap["main"])
+        self.snap["pr"] = foreign
+        self.assertEqual(self.tick()["action"], "occupied")
+        self.snap.pop("pr")
+        self.tick(900)
+        self.snap["pr"] = foreign
+        self.assertEqual(self.tick(901)["action"], "stale")
+        self.snap.pop("pr")
+        self.snap["already_released"] = True
+        self.assertEqual(self.tick(902)["action"], "stale")
+        self.assertEqual(len([c for c in self.calls if isinstance(c, tuple) and c[0] != "observe"]), 1)
+
+    def test_occupied_does_not_adopt_a_foreign_pr(self):
+        self.reply.update(pr=901, action="occupied", clear=True, owned=False)
+        self.assertNotIn("pr", self.tick())
+        self.reply = dict(pr=27, action="validating")
+        self.assertEqual(self.restart(900)["pr"], 27)
+        self.assertNotIn(("observe", 901), self.calls)
+
+    def test_failure_handoff_once_per_snapshot_even_after_new_attempt(self):
+        self.tick()
+        self.seen.update(state="failed", failure={"kind": "validation", "run_id": 10, "attempt": 1,
+                                                "credential": "excluded", "body": "untrusted"})
+        self.assertEqual(self.tick(1)["decision"], "triage-record")
+        self.seen["failure"]["attempt"] = 2
+        self.assertEqual(self.restart(2)["decision"], "triage-record")
+        self.assertEqual(len(self.handoffs), 1)
+        self.assertEqual(self.handoffs[0]["run_id"], 10)
+        self.assertNotIn("credential", self.handoffs[0])
+        self.assertNotIn("untrusted", "".join(p.read_text() for p in self.store.glob("*.json")))
+
+    def test_ambiguous_handoff_cannot_requeue_or_change_authority(self):
+        self.tick()
+        self.seen.update(state="failed", failure=dict(kind="validation", run_id=1, attempt=1, pr=999))
+        self.tick(1)
+        self.assertFalse(self.handoffs)
+        self.seen["failure"]["pr"] = 27
+
+        def uncertain(payload):
+            self.handoffs.append(payload)
+            raise TimeoutError()
+
+        self.assertEqual(self.tick(2, handoff=uncertain)["action"], "unresolved failure")
+        self.restart(3)
+        self.assertEqual(len(self.handoffs), 1)
+
+    def test_delivery_handoff_requires_verified_merge(self):
+        self.tick()
+        self.seen.update(state="failed", failure={"kind": "delivery", "run_id": 11, "attempt": 2})
+        self.tick(1)
+        self.assertFalse(self.handoffs)
+        self.merged()
+        self.seen.update(state="failed")
+        self.tick(2)
+        self.assertEqual(self.handoffs[0]["merge"], self.seen["merge"])
+
+    def test_lost_reply_backoff_and_reconciliation(self):
+        def lost(*args):
+            self.calls.append("lost")
+            raise TimeoutError("private")
+
+        self.assertEqual(self.tick(advance=lost)["action"], "backoff")
+        self.assertEqual(self.restart(59)["action"], "backoff")
+        self.tick(60, advance=lost)
+        self.assertEqual(self.restart(359)["action"], "backoff")
+        self.assertEqual(self.tick(360, advance=lost)["action"], "observation unavailable")
+        self.assertEqual(self.restart(9999)["action"], "observation unavailable")
+        self.assertEqual(self.calls.count("lost"), 3)
+        self.assertNotIn("private", json.dumps([p.read_text() for p in self.store.glob("*.json")]))
+
+    def test_different_targets_have_independent_slots(self):
+        self.tick()
+        self.cfg["target"] = "other"
+        self.tick(1)
+        self.assertEqual([c[0] for c in self.calls if isinstance(c, tuple)], ["publish", "publish"])

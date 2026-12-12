@@ -14,9 +14,9 @@ _In this [demo video](https://player.vimeo.com/video/1186371009?h=5626e4b899), S
 
 This public fork keeps upstream Symphony’s Elixir reference implementation and its
 existing workflow. Upstream coordinates isolated coding-agent runs and can take
-individual tasks through pull requests. This fork will explore coordinating the
-delivery of several completed changes together: deciding when to validate, testing
-an exact combined candidate, and publishing one trusted release PR.
+individual tasks through pull requests. This fork coordinates delivery across completed changes. It prepares
+independent candidates, validates exact revisions, and publishes through a
+protected pull request.
 
 The batch executor has been tested in a
 [synthetic release PR](https://github.com/Stacked-Technology/symphony-delivery-fixture/pull/1).
@@ -25,6 +25,11 @@ a trusted caller selects commits and invokes the batch executor. The GitHub
 publisher requires a trusted transport, a scoped identity, and a ref guard.
 See the [architecture and roadmap](docs/agent-native-delivery.md) for workflow
 examples and the publisher proof procedure.
+
+Trusted operators can [prepare independent batches](docs/batch-queue.md),
+[report approval decisions](tools/DECISION_DELIVERY.md) and opt into
+[periodic protected releases](tools/RELEASE_SCHEDULE.md). The operator owns
+provider access and policy. Scheduling starts disabled.
 
 ## Running Symphony
 
