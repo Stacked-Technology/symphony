@@ -169,6 +169,21 @@ superseded PRs, pass both the required numbers in `covered` and independently
 verified dispositions in `cleaned`. Each closure needs evidence of obsolete
 or preserved work. The helper never closes a PR or verifies provider data.
 
+For a submitted change, capture `completion_binding` from the trusted
+assignment, latest submission, current repair (or `None`), confirmed claim
+and tracker interval. Include the digest and the submitted source head and
+base in the independent review. A later submission invalidates that review
+even if the tracker interval and issue text stay the same. Verify that the
+reviewed member is the exact submitted change or an authenticated refresh
+of that source. Authenticate the repair and its ancestry separately.
+
+Repeat the binding check against current records after reading the tracker,
+immediately before the transition. Pass that new digest on the issue as
+`completion_binding` to `eligible_done`. A missing or replaced acceptance,
+unresolved hold, renewed lease, changed repair or changed set of required
+PRs must stop the write. Preserve superseded receipts for audit. A digest
+only detects drift. It grants no permission to change the tracker.
+
 Pass `eligible_done` an issue ID, repository, current interval and digest of
 the acceptance scope. A trusted reviewer binds each criterion to evidence
 for the reviewed member and required target. Verify native batch membership,

@@ -67,6 +67,37 @@ class ReviewEvidenceTest(unittest.TestCase):
         self.tests[("lib/list.py", "test_sorted")] = ["assert sorted(rows)"]
         self.assertIsNone(self.check())
 
+    def test_direct_and_refreshed_submission_must_bind_each_exact_pass(self):
+        legacy = self.verdict["challenge"]
+        for base, head in (("a"*40, "c"*40), ("5"*40, "6"*40)):
+            source = dict(source_base=base, source_head=head, completion_binding="1"*64)
+            self.subject.update(source)
+            self.evidence.update(source)
+            self.verdict["challenge"] = legacy
+            self.assertIsNone(self.check())
+            self.verdict["challenge"] = assessment_key(self.subject, self.needs)
+            self.assertTrue(self.check())
+            for key, value in source.items():
+                self.evidence.pop(key)
+                self.assertIsNone(self.check())
+                self.evidence[key] = "7"*len(value)
+                self.assertIsNone(self.check())
+                self.evidence[key] = value
+                self.subject.pop(key)
+                self.assertIsNone(assessment_key(self.subject, self.needs))
+                self.subject[key] = value
+            self.subject["completion_binding"] = self.evidence["completion_binding"] = "8"*64
+            self.assertIsNone(self.check())
+
+    def test_partial_invalid_and_inconsistent_source_are_rejected(self):
+        self.evidence["source_base"] = None
+        self.assertIsNone(self.check())
+        source = dict(source_head="c"*40, source_base="a"*40, completion_binding="1"*64)
+        for edits in (dict(source_base="0"*40), dict(source_base="d"*40), dict(source_head="d"*40),
+                      dict(source_head="d"*40, source_base="d"*40), dict(source_head=None),
+                      dict(source_head="x"*40), dict(completion_binding="1"*63), dict(completion_binding=None)):
+            self.assertIsNone(assessment_key({**self.subject, **source, **edits}, self.needs))
+
     def test_batch_requires_own_paths_and_same_admitted_tree(self):
         fields = dict(batch_head="1"*40, batch_tree="2"*40, batch_merge="3"*40)
         self.subject.update(**fields, batch_paths=["lib/list.py", "tests/list.py"])

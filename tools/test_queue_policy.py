@@ -150,6 +150,13 @@ class QueueTest(unittest.TestCase):
                      contained=True, member_verified=True)
         self.assertFalse(policy.eligible_done(issue, review, proof))
         self.assertTrue(policy.eligible_done(issue, dict(review, requires="merge"), proof))
+        current = dict(issue, completion_binding="a"*64)
+        bound = dict(review, requires="merge", completion_binding="a"*64)
+        self.assertTrue(policy.eligible_done(current, bound, proof))
+        self.assertFalse(policy.eligible_done(issue, bound, proof))
+        self.assertFalse(policy.eligible_done(current, dict(review, requires="merge"), proof))
+        for binding in ("b"*64, "a"*63, None, True):
+            self.assertFalse(policy.eligible_done(dict(current, completion_binding=binding), bound, proof))
         for key in ("scope", "interval", "repository", "id"):
             self.assertFalse(policy.eligible_done(issue, dict(review, requires="merge"),
                                                   dict(proof, **{key: "old"})))
@@ -228,3 +235,66 @@ class IntendedPullsTest(unittest.TestCase):
         repeated = [dict(p, **solo) for p in (self.a, self.b)]
         self.assertFalse(policy.verified_pull_set([solo, solo], repeated))
         self.assertTrue(policy.verified_pull_set([solo, dict(solo, number=11)], repeated))
+
+
+class CompletionBindingTest(unittest.TestCase):
+    def setUp(self):
+        self.context = dict(repository="sample/project", stage="stage", issue="T-1",
+                            tracker_id="one", interval="2025-01-02T00:00:00Z")
+        self.owner = dict(identifier="T-1", pulls=[{"batch": True}])
+        self.posted = dict(issue="T-1", id="one", base="a"*40, head="b"*40, state="submitted")
+        self.claim = dict(identifier="T-1", confirmed_at="2025-01-01T00:00:00Z",
+                          state_started_at="older", progress_started_at=self.context["interval"])
+
+    def bind(self, *, owner=None, posted=None, claim=None, repair=None, **changed):
+        return policy.completion_binding(self.owner if owner is None else owner,
+                                         self.posted if posted is None else posted,
+                                         repair, self.claim if claim is None else claim,
+                                         **dict(self.context, **changed))
+
+    def test_new_submission_in_same_interval_invalidates_old_review(self):
+        prior = self.bind()
+        self.assertRegex(prior, r"^[0-9a-f]{64}$")
+        self.assertEqual(prior, self.bind(posted=dict(reversed(list(self.posted.items())))))
+        for delta in (dict(head="c"*40), dict(base="d"*40)):
+            changed = self.bind(posted=dict(self.posted, **delta))
+            self.assertIsNotNone(changed)
+            self.assertNotEqual(prior, changed)
+        for pin in (dict(covered=[33]), dict(accepted_merges=["f"*40]),
+                    dict(pulls=[{"number": 72, "branch": "reviewed/topic"}, {"batch": True}])):
+            self.assertNotEqual(prior, self.bind(owner=dict(self.owner, **pin)))
+        self.assertNotEqual(prior, self.bind(claim=dict(self.claim, confirmed_at="new")))
+        self.assertNotEqual(prior, self.bind(repository="elsewhere"))
+        self.assertNotEqual(prior, self.bind(stage="elsewhere"))
+
+    def test_incomplete_or_mismatched_inputs_hold(self):
+        for field, obj, edits in (
+            ("claim", self.claim, [dict(identifier="T-2"), dict(confirmed_at=True),
+                                   dict(assignee="other"), dict(progress_started_at="reopened")]),
+            ("posted", self.posted, [dict(issue="T-2"), dict(id="two"), dict(state="running"),
+                                     dict(head="short"), dict(base=self.posted["head"])]),
+            ("owner", self.owner, [dict(pulls=[]), dict(pulls=[None]), dict(identifier="T-2")])
+        ):
+            for edit in edits:
+                self.assertIsNone(self.bind(**{field: dict(obj, **edit)}))
+        for field in self.context:
+            self.assertIsNone(self.bind(**{field: ""}))
+        self.assertIsNone(self.bind(interval="older"))
+        self.assertIsNone(self.bind(tracker_id="two"))
+
+    def test_repair_requires_matching_reservation_and_new_submission(self):
+        repair = dict(self.context, verified=True, lineage_verified=True,
+                      source="c"*40, member="d"*40, head="e"*40)
+        claim = dict(self.claim, repair_claim=repair["head"], repair_count=1)
+        reviewed = self.bind(repair=repair, claim=claim)
+        self.assertIsNotNone(reviewed)
+        self.assertNotEqual(reviewed, self.bind())
+        self.assertIsNone(self.bind(claim=claim))
+        self.assertIsNone(self.bind(repair=repair))
+        self.assertIsNone(self.bind(claim=dict(self.claim, repair_count=1)))
+        for key in ("verified", "lineage_verified", "source", "member", "head", *self.context):
+            self.assertIsNone(self.bind(claim=claim, repair=dict(repair, **{key: None})))
+        for key in ("source", "member", "head"):
+            self.assertIsNone(self.bind(claim=claim, repair=repair,
+                                        posted=dict(self.posted, head=repair[key])))
+        self.assertNotEqual(reviewed, self.bind(claim=claim, repair=dict(repair, attempt=2)))

@@ -22,4 +22,27 @@ its own. It cannot authorize a change, clear a hold or advance a release.
   without a visible receipt requires reconciliation. Never truncate the
   checkpoint, undo another person's edit or send an unrelated decision.
 
+## When the owner makes space
+
+The first full read records the task version in `full_version`. After
+three probes the helper stops fetching the task. Pass an independently
+authenticated, fresh task as `owner_observation` to `deliver` or
+`workflow_owner` to check for room. A zero-argument callback can supply
+the same observation lazily. It runs only for a parked full checkpoint
+with no write reservation. Share a paced task read across the scan, and
+return `None` between reads. The helper keeps the hold if the read fails.
+
+An existing exact line is covered without a write. Otherwise the owner,
+open task and immutable references must still match. A legacy full record
+without a version first establishes a baseline. Delivery can resume only
+on a strictly newer version with room for the entire checkpoint, separator
+and question in UTF-16 code units. A newer full version advances the
+baseline. The coordinator must still verify the candidate immediately
+before the atomic update.
+
+Capacity probes spend no write attempts. The first write reserves its
+exact version and payload digest before the callback runs. No later
+observation resets that reservation or the three-attempt bound. After a
+crash during the final attempt, only one last readback is allowed.
+
 Run python3 -B -m unittest discover -s tools -p test_decision_delivery.py.
