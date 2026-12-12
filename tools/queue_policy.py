@@ -90,6 +90,153 @@ def failure_action(failure, now, delays=(60, 300)):
     return "approval" if kind == "approval" else "diagnose"
 
 
+def _sha(value):
+    return isinstance(value, str) and re.fullmatch("[0-9a-f]{40}", value) is not None
+
+
+def _positive(value):
+    return type(value) is int and value > 0
+
+
+def identify_repair(failure, jobs, members, rules, summaries=()):
+    """Select one member from a complete, authenticated failed attempt.
+
+    The adapter binds the batch and all member diffs to its signed journal.
+    Only operator-defined step names and instructions reach a worker.
+    """
+    candidate = failure.get("candidate") or {}
+    if (failure.get("verified") is not True or failure.get("kind") != "code"
+            or not failure.get("repository") or not failure.get("stage")
+            or candidate.get("repository") != failure["repository"]
+            or candidate.get("target") != failure["stage"]
+            or not _positive(candidate.get("number"))
+            or not all(_sha(candidate.get(k)) for k in ("head", "base", "tree"))
+            or candidate["head"] != failure.get("head")
+            or not all(_positive(failure.get(k)) for k in ("run_id", "attempt"))
+            or not members or not _positive(jobs.get("total_count")) or not isinstance(jobs.get("jobs"), list)
+            or jobs.get("total_count") != len(jobs["jobs"])):
+        return None
+    if any(not m.get("issue") or not _sha(m.get("head")) or not m.get("paths")
+           for m in members):
+        return None
+    failed = []
+    seen = set()
+    for job in jobs["jobs"]:
+        if (not _positive(job.get("id")) or job["id"] in seen
+                or job.get("run_id") != failure["run_id"]
+                or job.get("run_attempt") != failure["attempt"]
+                or job.get("head_sha") != candidate["head"] or job.get("status") != "completed"):
+            return None
+        seen.add(job["id"])
+        if job.get("conclusion") in ("success", "skipped", "neutral"):
+            continue
+        if job.get("conclusion") != "failure":
+            return None
+        steps = [s.get("name") for s in job.get("steps", []) if s.get("conclusion") == "failure"]
+        if not steps:
+            return None
+        for step in steps:
+            key = job.get("name"), step
+            if key in summaries:
+                continue
+            if key not in rules:
+                return None
+            failed.append((job["id"], key))
+    if len(failed) != 1:
+        return None
+    job_id, key = failed[0]
+    prefixes, criteria = rules[key]
+    if (not isinstance(prefixes, (list, tuple)) or not prefixes
+            or not all(isinstance(p, str) and p for p in prefixes)
+            or not isinstance(criteria, str) or not criteria.strip()):
+        return None
+    owners = [m for m in members if any(p.startswith(tuple(prefixes)) for p in m["paths"])]
+    if len(owners) != 1:
+        return None
+    return {**failure, "job_id": job_id, "step": key[1], "issue": owners[0]["issue"],
+            "member": owners[0]["head"], "criteria": criteria}
+
+
+def verified_refresh(issue, base, member, source, git, arrival, excluded):
+    """Trace only recorded two-parent refreshes with reproducible Git trees.
+
+    git(*args) returns stripped output or raises on any nonzero status.
+    An adapter must reject missing receipts and errors. A repair can exempt
+    its quarantined tip only. Publication must exclude every failed revision.
+    """
+    if not issue or not all(map(_sha, (base, member, source))):
+        return False
+    original, current = member, base
+    for depth in range(32):
+        if excluded(member):
+            return False
+        receipt = arrival(member)
+        tree = git("rev-parse", member + "^{tree}")
+        if not _sha(tree) or not receipt or not _sha(receipt.get("base")):
+            return False
+        old_base = receipt["base"]
+        if receipt != {"issue": issue, "head": member, "tree": tree, "base": old_base}:
+            return False
+        if depth == 0 and old_base != current:
+            return False
+        if depth and (old_base == current or git("merge-base", old_base, current) != old_base):
+            return False
+        if member == source:
+            return (git("merge-base", old_base, source) == old_base
+                    and (depth == 0 or git("merge-tree", "--write-tree", base, source)
+                         == git("rev-parse", original + "^{tree}")))
+        parents = git("show", "-s", "--format=%P", member).split()
+        if len(parents) != 2 or parents[0] != old_base or not _sha(parents[1]):
+            return False
+        if git("merge-tree", "--write-tree", old_base, parents[1]) != tree:
+            return False
+        member, current = parents[1], old_base
+    return False
+
+
+def submission_hold(submission, repair, claim, *, repository, stage, issue, tracker_id, interval):
+    """Lift only the submission hold for a verified repair of the same claim.
+
+    Other holds, live leases, dependencies and overlap checks still apply.
+    """
+    if not submission:
+        return "missing submission" if repair else None
+    if not (issue and tracker_id and submission.get("id") == tracker_id and submission.get("issue") == issue):
+        return "submission identity changed"
+    if not repair or submission.get("state") != "submitted":
+        return submission.get("state") or "incomplete submission"
+    if repair.get("source") != submission.get("head"):
+        return "submitted"
+    candidate = repair.get("candidate") or {}
+    if (not interval or not repository or not stage or not claim
+            or claim.get("identifier") != issue or not claim.get("confirmed_at")
+            or (claim.get("progress_started_at") or claim.get("state_started_at")) != interval
+            or repair.get("interval") != interval or repair.get("tracker_id") != tracker_id
+            or repair.get("issue") != issue or repair.get("repository") != repository
+            or repair.get("stage") != stage or repair.get("lineage_verified") is not True
+            or candidate.get("repository") != repository or candidate.get("target") != stage
+            or candidate.get("head") != repair.get("head") or not _positive(candidate.get("number"))
+            or not all(_sha(candidate.get(k)) for k in ("head", "tree", "base"))
+            or not all(_sha(repair.get(k)) for k in ("source", "member"))
+            or not all(_positive(repair.get(k)) for k in ("run_id", "attempt", "job_id"))
+            or not isinstance(repair.get("criteria"), str) or not repair["criteria"].strip()
+            or repair.get("kind") != "code" or failure_action(repair, 0) != "repair"):
+        return "unverified repair"
+    if claim.get("repair_claim") == repair["head"]:
+        return "repair already dispatched"
+    count = claim.get("repair_count", 0)
+    if type(count) is not int or not 0 <= count < 2:
+        return "repair limit reached"
+    return None
+
+
+def claim_repair(submission, repair, claim, **context):
+    """Call inside the worker lease and persist before starting the turn."""
+    if not repair or submission_hold(submission, repair, claim, **context) is not None:
+        return None
+    return dict(claim, repair_claim=repair["head"], repair_count=claim.get("repair_count", 0) + 1)
+
+
 def reserve(directory, key, payload):
     """One durable write intent across restarts. A lost reply requires readback."""
     directory = Path(directory)

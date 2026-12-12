@@ -47,6 +47,37 @@ a protected ref directly. Consume authenticated deployment receipts for
 the exact merged revision and component scope. A conflicting refresh or
 excluded change needs an owner decision.
 
+## Returning a failed submission to implementation
+
+1. Authenticate a terminal code failure against the original pull request,
+   base, tested tree, head, run and attempt. Pass the complete attempt jobs
+   and every journal member with its changed paths to `identify_repair`.
+   A rule maps an exact job and step pair to path prefixes and trusted
+   acceptance instructions. Only explicitly configured aggregation steps
+   may be ignored. An incomplete attempt, another failing check or ambiguous
+   ownership leaves the batch in diagnosis. Keep provider logs out of prompts.
+2. Verify the failed member against the original submission using
+   `verified_refresh`. Supply a restricted Git reader and private arrival
+   receipts. Reject any exception. Each two-parent refresh must replay
+   exactly, including a final tree comparison with the original source.
+   Only repair preparation can exempt the failed tip from quarantine.
+   Keep that commit and its prior branch available for recovery.
+3. Bind the result to the original `source`, stable `tracker_id` and claim
+   `interval`. Set `lineage_verified` only after verification. Use `act_once`
+   to persist one private request per failure and issue. On restart reconcile
+   the saved payload against pending requests and claims before dispatching.
+4. Use `submission_hold` alongside existing scope, ownership, dependency and
+   lease checks. A verified repair releases only its own submission hold.
+   Recheck the claim interval with the tracker. Under the exclusive worker
+   lease persist the nonempty result of `claim_repair` before starting a
+   repair turn. A lost response, changed submission or repeated failure of
+   the same revision cannot authorize another worker. After two distinct
+   repairs in one claim interval require diagnosis.
+5. Start from the preserved member in a clean workspace. Leave dirty work
+   intact and report the conflict. A replacement must retain its failed
+   parent and pass normal intake, review, CI and protected admission.
+   Never count repair dispatch as acceptance or release evidence.
+
 ## Completion evidence
 
 Pass `eligible_done` an issue ID, repository, current interval and digest of
