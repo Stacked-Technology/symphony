@@ -77,6 +77,8 @@ def independent_batches(entries, limit):
 
 def failure_action(failure, now, delays=(60, 300)):
     """Return the next eligible action for an exact authenticated failure."""
+    if failure.get("kind") == "changes_requested":
+        return "repair" if _verified_batch_review(failure) else "unverified"
     if failure.get("kind") == "review":
         return "repair" if _verified_review(failure) else "unverified"
     if failure.get("kind") == "conflict":
@@ -103,14 +105,17 @@ def _positive(value):
     return type(value) is int and value > 0
 
 
-def identify_repair(failure, jobs, members, rules, summaries=()):
+def identify_repair(failure, jobs, members, rules, summaries=(), *, require_summary=False):
     """Select one member from a complete, authenticated failed attempt.
 
     The adapter binds the batch and all member diffs to its signed journal.
-    Only operator-defined step names and instructions reach a worker.
+    Only exact operator-defined jobs, steps and instructions can authorize
+    repairs. A required aggregation gate must fail on its own expected step.
     """
-    candidate = failure.get("candidate") or {}
-    if (failure.get("verified") is not True or failure.get("kind") != "code"
+    if not isinstance(failure, dict) or not isinstance(jobs, dict):
+        return None
+    candidate = failure.get("candidate")
+    if (not isinstance(candidate, dict) or failure.get("verified") is not True or failure.get("kind") != "code"
             or not failure.get("repository") or not failure.get("stage")
             or candidate.get("repository") != failure["repository"]
             or candidate.get("target") != failure["stage"]
@@ -118,16 +123,21 @@ def identify_repair(failure, jobs, members, rules, summaries=()):
             or not all(_sha(candidate.get(k)) for k in ("head", "base", "tree"))
             or candidate["head"] != failure.get("head")
             or not all(_positive(failure.get(k)) for k in ("run_id", "attempt"))
-            or not members or not _positive(jobs.get("total_count")) or not isinstance(jobs.get("jobs"), list)
+            or not isinstance(members, (list, tuple)) or not members
+            or not _positive(jobs.get("total_count")) or not isinstance(jobs.get("jobs"), list)
             or jobs.get("total_count") != len(jobs["jobs"])):
         return None
-    if any(not m.get("issue") or not _sha(m.get("head")) or not m.get("paths")
-           for m in members):
+    if any(not isinstance(m, dict) or not isinstance(m.get("issue"), str) or not m["issue"].strip()
+           or not _sha(m.get("head")) or not _valid_paths(m.get("paths")) for m in members):
+        return None
+    if any(len({m[field] for m in members}) != len(members) for field in ("issue", "head")):
         return None
     failed = []
     seen = set()
+    gates = set()
     for job in jobs["jobs"]:
-        if (not _positive(job.get("id")) or job["id"] in seen
+        if (not isinstance(job, dict) or not _positive(job.get("id")) or job["id"] in seen
+                or not _positive(job.get("run_id")) or not _positive(job.get("run_attempt"))
                 or job.get("run_id") != failure["run_id"]
                 or job.get("run_attempt") != failure["attempt"]
                 or job.get("head_sha") != candidate["head"] or job.get("status") != "completed"):
@@ -135,19 +145,26 @@ def identify_repair(failure, jobs, members, rules, summaries=()):
         seen.add(job["id"])
         if job.get("conclusion") in ("success", "skipped", "neutral"):
             continue
-        if job.get("conclusion") != "failure":
+        if (job.get("conclusion") != "failure" or not isinstance(job.get("name"), str)
+                or not isinstance(job.get("steps"), list)):
             return None
-        steps = [s.get("name") for s in job.get("steps", []) if s.get("conclusion") == "failure"]
-        if not steps:
+        if any(not isinstance(s, dict) or s.get("status", "completed") != "completed"
+               or s.get("conclusion") not in ("failure", "success", "skipped", "neutral")
+               for s in job["steps"]):
             return None
-        for step in steps:
-            key = job.get("name"), step
-            if key in summaries:
-                continue
-            if key not in rules:
+        steps = [s.get("name") for s in job["steps"] if s["conclusion"] == "failure"]
+        if len(steps) != 1 or not isinstance(steps[0], str):
+            return None
+        key = job["name"], steps[0]
+        if key in summaries:
+            if key in gates or key in rules:
                 return None
+            gates.add(key)
+        elif key in rules:
             failed.append((job["id"], key))
-    if len(failed) != 1:
+        else:
+            return None
+    if len(failed) != 1 or (require_summary and len(gates) != 1):
         return None
     job_id, key = failed[0]
     prefixes, criteria = rules[key]
@@ -158,8 +175,13 @@ def identify_repair(failure, jobs, members, rules, summaries=()):
     owners = [m for m in members if any(p.startswith(tuple(prefixes)) for p in m["paths"])]
     if len(owners) != 1:
         return None
-    return {**failure, "job_id": job_id, "step": key[1], "issue": owners[0]["issue"],
-            "member": owners[0]["head"], "criteria": criteria}
+    owner = owners[0]
+    paths = sorted(p for p in owner["paths"] if p.startswith(tuple(prefixes)))
+    if "approved_paths" in owner and (not _valid_paths(owner["approved_paths"])
+                                      or not set(paths).issubset(owner["approved_paths"])):
+        return None
+    return {**failure, "job_id": job_id, "job": key[0], "step": key[1], "issue": owner["issue"],
+            "member": owner["head"], "paths": paths, "criteria": criteria}
 
 
 def verified_refresh(issue, base, member, source, git, arrival, excluded):
@@ -292,6 +314,30 @@ def _verified_conflict(repair):
             and isinstance(repair.get("criteria"), str) and bool(repair["criteria"].strip()))
 
 
+def _verified_batch_review(repair):
+    """A change request on one quarantined member, distinct from a failed job."""
+    candidate, review = repair.get("candidate"), repair.get("review")
+    if not isinstance(candidate, dict) or not isinstance(review, dict):
+        return False
+    ids = review.get("ids")
+    return (repair.get("verified") is True and repair.get("lineage_verified") is True
+            and all(repair.get(k) for k in ("repository", "stage", "issue", "tracker_id", "interval"))
+            and all(_sha(repair.get(k)) for k in ("source", "member", "head"))
+            and all(_positive(repair.get(k)) for k in ("run_id", "attempt"))
+            and _positive(candidate.get("number"))
+            and candidate.get("repository") == repair["repository"]
+            and candidate.get("target") == repair["stage"] and candidate.get("head") == repair["head"]
+            and all(_sha(candidate.get(k)) for k in ("base", "tree"))
+            and isinstance(repair.get("criteria"), str) and bool(repair["criteria"].strip())
+            and set(review) == {"source", "ids", "paths", "confirmed_paths", "requires_owner", "digest"}
+            and isinstance(review["digest"], str) and bool(re.fullmatch("[0-9a-f]{64}", review["digest"]))
+            and review["source"] == repair["source"] and review["requires_owner"] is False
+            and isinstance(ids, list) and 0 < len(ids) <= 100 and all(_positive(i) for i in ids)
+            and len(ids) == len(set(ids)) and _valid_paths(review["paths"])
+            and _valid_paths(review["confirmed_paths"])
+            and set(review["confirmed_paths"]).issubset(review["paths"]))
+
+
 def _verified_attempt(repair, repository, stage):
     candidate = repair.get("candidate") or {}
     return (repair.get("kind") == "code" and candidate.get("repository") == repository
@@ -332,6 +378,11 @@ def submission_hold(submission, repair, claim, *, repository, stage, issue, trac
             return "conflict base changed"
     elif repair.get("kind") == "review":
         if not _verified_review(repair) or repair["source_base"] != submission.get("base"):
+            return "unverified repair"
+        if repair["review"] != current_review:
+            return "review changed"
+    elif repair.get("kind") == "changes_requested":
+        if not _verified_batch_review(repair):
             return "unverified repair"
         if repair["review"] != current_review:
             return "review changed"
@@ -417,7 +468,7 @@ def eligible_done(issue, review, proof):
         return False
     if any(not issue.get(k) or issue[k] != review.get(k) for k in ("id", "scope", "interval", "repository")):
         return False
-    if not all(proof.get(k) == issue[k] for k in ("id", "repository")):
+    if not all(proof.get(k) == issue[k] for k in ("id", "repository", "interval", "scope")):
         return False
     if proof.get("contained") is not True or proof.get("member_verified") is not True:
         return False
@@ -434,10 +485,17 @@ def eligible_done(issue, review, proof):
         return False
     if required == "merge":
         return True
-    receipt = proof.get("release") or {}
-    if (receipt.get("merge") != proof["merge"] or receipt.get("id") != issue["id"]
-            or receipt.get("verified") is not True or not receipt.get("applied_scope")
-            or receipt["applied_scope"] != review.get("release_scope")):
+    receipt = proof.get("release")
+    if not isinstance(receipt, dict) or receipt.get("verified") is not True:
+        return False
+    for key in ("id", "interval", "scope", "repository", "target", "member"):
+        if (receipt.get(key) != review.get(key) or proof.get(key) != review.get(key)
+                or key in issue and issue[key] != review.get(key)):
+            return False
+    if (receipt.get("merge") != proof["merge"] or not receipt.get("applied_scope")
+            or receipt["applied_scope"] != review.get("release_scope")
+            or receipt.get("review_sha256") != digest(review)
+            or receipt.get("receipt_sha256") != digest({k: v for k, v in receipt.items() if k != "receipt_sha256"})):
         return False
     return required == "production" or receipt.get("live_validated") is True
 

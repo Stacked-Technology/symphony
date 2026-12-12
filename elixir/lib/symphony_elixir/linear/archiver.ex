@@ -5,10 +5,23 @@ defmodule SymphonyElixir.Linear.Archiver do
   require Logger
   alias SymphonyElixir.Config
   alias SymphonyElixir.Linear.Client
+  alias SymphonyElixir.WorkTime
 
   @endpoint "https://api.linear.app/graphql"
   @period_ms :timer.minutes(5)
   @types ["completed", "canceled"]
+  @done_list """
+  query SymphonyArchiveCandidatesDone($project: String!, $state: ID!, $cutoff: DateTimeOrDuration!, $after: String) {
+    issues(first: 50, after: $after, includeArchived: false, filter: {
+      project: {slugId: {eq: $project}},
+      state: {id: {eq: $state}},
+      completedAt: {lte: $cutoff}
+    }) {
+      nodes { id }
+      pageInfo { hasNextPage endCursor }
+    }
+  }
+  """
   @list """
   query SymphonyArchiveCandidates($project: String!, $cutoff: DateTimeOrDuration!, $after: String) {
     issues(first: 50, after: $after, includeArchived: false, filter: {
@@ -84,7 +97,7 @@ defmodule SymphonyElixir.Linear.Archiver do
     gql = fn query, vars -> request.(query, vars, %{tracker | api_key: token}) end
 
     with true <- is_binary(token) and token != "",
-         {:ok, ids} <- candidates(gql, project, cutoff, nil, %{}, MapSet.new()) do
+         {:ok, ids} <- candidates(list_reader(gql, tracker), project, cutoff, nil, %{}, MapSet.new()) do
       archive_candidates(ids, gql, tracker, cutoff)
     else
       false -> {:error, :missing_token}
@@ -104,7 +117,7 @@ defmodule SymphonyElixir.Linear.Archiver do
     vars = %{project: project, cutoff: DateTime.to_iso8601(cutoff), after: cursor}
 
     with {:ok, %{"data" => %{"issues" => %{"nodes" => nodes, "pageInfo" => info}}} = result}
-         when is_list(nodes) <- gql.(@list, vars),
+         when is_list(nodes) <- gql.(vars),
          true <- no_errors?(result) do
       ids =
         Enum.reduce(nodes, ids, fn
@@ -118,6 +131,11 @@ defmodule SymphonyElixir.Linear.Archiver do
     end
   end
 
+  defp list_reader(gql, %{archive_done_state_id: state}) when is_binary(state),
+    do: fn vars -> gql.(@done_list, Map.put(vars, :state, state)) end
+
+  defp list_reader(gql, _tracker), do: fn vars -> gql.(@list, vars) end
+
   defp next_page(%{"hasNextPage" => false}, _gql, _project, _cutoff, _seen, ids), do: {:ok, ids}
 
   defp next_page(%{"hasNextPage" => true, "endCursor" => next}, gql, project, cutoff, seen, ids)
@@ -130,22 +148,19 @@ defmodule SymphonyElixir.Linear.Archiver do
   defp next_page(_, _, _, _, _, _), do: {:error, :invalid_cursor}
 
   defp archive_candidates(ids, gql, tracker, cutoff) do
-    Enum.reduce_while(ids, 0, fn id, count ->
-      case check_and_archive(gql, id, tracker, cutoff) do
-        :skip -> {:cont, count}
-        :ok when count < 24 -> {:cont, count + 1}
-        :ok -> {:halt, count + 1}
-        {:error, _} = error -> {:halt, error}
-      end
-    end)
-    |> case do
-      count when is_integer(count) ->
-        if count > 0, do: Logger.info("Archived #{count} terminal Linear issues")
-        :ok
+    {count, result} =
+      Enum.reduce_while(ids, {0, :ok}, fn id, {count, result} = progress ->
+        case check_and_archive(gql, id, tracker, cutoff) do
+          :skip -> {:cont, progress}
+          :ok when count < 24 -> {:cont, {count + 1, result}}
+          :ok -> {:halt, {count + 1, result}}
+          {:error, :receipt_unavailable} = error -> {:cont, {count, error}}
+          {:error, _} = error -> {:halt, {count, error}}
+        end
+      end)
 
-      error ->
-        error
-    end
+    if count > 0, do: Logger.info("Archived #{count} terminal Linear issues")
+    result
   end
 
   defp check_and_archive(gql, id, tracker, cutoff) do
@@ -210,7 +225,9 @@ defmodule SymphonyElixir.Linear.Archiver do
            :ok <- File.write(temp, data, [:sync]),
            result when result in [:ok, {:error, :eexist}] <- File.ln(temp, final),
            {:ok, %File.Stat{type: :regular}} <- File.lstat(final),
-           {:ok, ^data} <- File.read(final) do
+           {:ok, ^data} <- File.read(final),
+           :ok <- WorkTime.sync_directory(folder),
+           :ok <- WorkTime.sync_directory(Path.dirname(folder)) do
         :ok
       else
         _ -> {:error, :receipt_unavailable}
