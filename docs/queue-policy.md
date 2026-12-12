@@ -20,6 +20,34 @@ Backlog IDs after rereading project, ID, revision, state, labels, assignee and
 dependencies. Reconcile uncertain writes before retrying. A retry for one
 issue cannot authorize promotions.
 
+On a full poll pass timer-owned IDs as `retrying=` alongside the observed
+items. Include their groups and direct `resources` even when a card is
+filtered out. A retry protects its scope while leaving the slot free. Pass
+stable case-insensitive resource tokens for each file and companion test.
+Compute shared tokens per item. Joining the entire catalog transitively
+would let an unselected item block independent work. Set `reserve_scope=True`
+for retained claims and submissions until the owner verifies release. Include
+a specific hold for display. Ordinary unselected holds reserve nothing.
+
+Use `prepare_dispatch` to recheck the ranked selection. The readback and
+promotion callbacks each run at most once per selected ID. Return `True`
+for confirmed success, `False` only for a proven pre-write skip, and `None`
+for missing observations, budget limits or an ambiguous result. Keep
+`pending` separate from starts. Record a promotion intent durably before
+writing, then reconcile it against the tracker before any retry. Bound
+per-poll reads, persist `readback_delay` by issue and revision on failed
+reads, and exclude those rows until due. Delayed reads confer no authority.
+A new revision always needs fresh evaluation.
+
+Report `wait_details` per issue using trusted reason codes, excluding
+active or selected work. Count only the first reason per issue in totals.
+Before calling `implementation_count`, the adapter must establish a
+current claim interval, exclusive lease, live process, recent activity
+and concrete changes from that session. Mark only those rows with
+`active_implementation=True`. The function clears flags for duplicate
+issues or processes and unverified runtime pins. A launch request, an
+idle process and a dirty checkout alone provide no implementation proof.
+
 A claim is resumable only within its original state interval, with its
 original assignee and workspace and no live worker or pending submission.
 Hold an exclusive lock through the worker lifetime. Persist the submission
