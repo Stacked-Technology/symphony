@@ -57,6 +57,19 @@ defmodule SymphonyElixir.WorkTime do
     end
   end
 
+  # Syncing a file alone does not persist the directory entry created by File.ln/2.
+  @doc false
+  @spec sync_directory(Path.t()) :: :ok | {:error, atom()}
+  def sync_directory(path) do
+    with {:ok, dir} <- :file.open(String.to_charlist(path), [:read, :raw, :directory]) do
+      try do
+        :file.sync(dir)
+      after
+        :file.close(dir)
+      end
+    end
+  end
+
   defp with_issue_details(receipt, issue, true), do: Map.put(receipt, :issue_details, Map.take(issue, @issue_detail_fields))
   defp with_issue_details(receipt, _issue, _disabled), do: receipt
 
@@ -77,8 +90,9 @@ defmodule SymphonyElixir.WorkTime do
            :ok <- File.write(tmp, "", [:exclusive]) do
         try do
           with :ok <- File.chmod(tmp, 0o600),
-               :ok <- File.write(tmp, Jason.encode_to_iodata!(receipt)),
-               do: File.ln(tmp, final)
+               :ok <- File.write(tmp, Jason.encode_to_iodata!(receipt), [:sync]),
+               :ok <- File.ln(tmp, final),
+               do: sync_directory(dir)
         after
           File.rm(tmp)
         end

@@ -606,7 +606,9 @@ start, completion and interval times, and rereads the issue before archiving.
 A missing directory setting, conflicting record, failed write, changed state
 or a child issue prevents archival. Timing receipts for individual turns
 remain independent. No worker time is inferred for manually completed work.
-Queues without the exact state option retain the existing terminal policy.
+Exact Done queries filter by state and completion age. The coordinator syncs
+the receipt and its directory before archiving. A conflicting receipt holds
+only that issue. Queues without this option retain the terminal policy.
 
 The operator uses a trusted bare checkout by default for hash-verified open
 head reads. An explicit changeset inventory takes precedence. Mutable GitHub

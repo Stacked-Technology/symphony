@@ -55,9 +55,15 @@ excluded change needs an owner decision.
    base, tested tree, head, run and attempt. Pass the complete attempt jobs
    and every journal member with its changed paths to `identify_repair`.
    A rule maps an exact job and step pair to path prefixes and trusted
-   acceptance instructions. Only explicitly configured aggregation steps
-   may be ignored. An incomplete attempt, another failing check or ambiguous
-   ownership leaves the batch in diagnosis. Keep provider logs out of prompts.
+   acceptance instructions. Use separate names for the job running tests
+   and the job reporting the aggregate result. Set `require_summary=True`
+   for a workflow requiring one failed aggregate step from `summaries`.
+   The aggregate cannot itself identify a repair. A renamed step, incomplete
+   attempt, another failing check or ambiguous ownership leaves the batch in
+   diagnosis. Replay representative attempt data when a workflow changes.
+   Supply `approved_paths` on a member to constrain its affected files to
+   an exact reviewed list. The result records the job name, job ID, step
+   and matching paths. Keep provider logs out of prompts.
 2. Verify the failed member against the original submission using
    `verified_refresh`. Supply a restricted Git reader and private arrival
    receipts. Reject any exception. Each two-parent refresh must replay
@@ -141,3 +147,34 @@ A review repair shares the per-source reservation and per-claim limit
 with other repairs. Retain the original member, validate the correction
 and submit it to normal protected admission. Review evidence cannot
 substitute for a CI attempt, acceptance evidence or release authorization.
+
+## Changes requested after a batch has entered review
+
+The trusted adapter may retire an exact, unmerged candidate and preserve
+its sole member for a scoped correction. Authenticate the reviewer, current
+request, batch revision and member ancestry independently. Record the
+candidate, original submission, member, claim interval and run as for a
+failed submission. Use `kind="changes_requested"` and a `review` containing
+the submission SHA in `source`, numeric review `ids`, changed `paths`, the
+subset of `confirmed_paths` under review, `requires_owner=False` and the
+SHA-256 `digest` of the active reviews and their inline comments. An edited
+comment invalidates a saved assessment even when its ID and path stay fixed.
+Do not infer a failed job from a review or send untrusted comments to
+workers. Hold ambiguous ownership, unresolved approvals, stale comments and
+requests without independently verified criteria.
+
+Pass that observation as `current_review` when checking and claiming the
+repair. Recheck live reviews before checkout. A withdrawal or change stops
+dispatch. Apply the same one-time reservation, claim limit, lease, preserved
+branch and protected admission requirements as for a failed batch.
+
+## Operator integration
+
+- [Discover and group work](queue-discovery.md) before allocating implementation slots.
+- [Record attempts and review changes](recovery-ledger.md) before retrying or assigning repairs.
+- [Check independent evidence](review-evidence.md) against each criterion and the exact passing test.
+- [Verify release and live evidence](release-evidence.md) when the issue requires delivery beyond merge.
+
+Include the current issue ID, repository, scope digest and continuous claim
+interval in the merge proof, including for merge-only issues. A changed
+scope or a reopened issue invalidates earlier acceptance.

@@ -3,6 +3,7 @@ from tempfile import TemporaryDirectory
 import unittest
 
 import queue_policy as policy
+from release_evidence import bind_release
 
 
 def row(key, state="todo", **extra):
@@ -58,14 +59,23 @@ class QueueTest(unittest.TestCase):
         issue = dict(id="uuid", interval="start", scope="digest", repository="test")
         review = dict(issue, member="a"*40, target="branch", criteria={"one": "test receipt"},
                       requires="live", release_scope=["api"])
-        proof = dict(id="uuid", repository="test", merge="b"*40, member="a"*40, target="branch",
+        proof = dict(issue, merge="b"*40, member="a"*40, target="branch",
                      contained=True, member_verified=True)
         self.assertFalse(policy.eligible_done(issue, review, proof))
         self.assertTrue(policy.eligible_done(issue, dict(review, requires="merge"), proof))
+        for key in ("scope", "interval", "repository", "id"):
+            self.assertFalse(policy.eligible_done(issue, dict(review, requires="merge"),
+                                                  dict(proof, **{key: "old"})))
         proof["release"] = dict(merge="b"*40, id="uuid", applied_scope=["api"], verified=True)
-        self.assertTrue(policy.eligible_done(issue, dict(review, requires="production"), proof))
-        self.assertFalse(policy.eligible_done(issue, review, proof))
+        self.assertFalse(policy.eligible_done(issue, dict(review, requires="production"), proof))
         proof["release"]["live_validated"] = True
+        self.assertFalse(policy.eligible_done(issue, review, proof))
+
+        def resolve(source, component):
+            return dict(repository="test", source=source, component=component, outcome="applied",
+                        run=1, attempt=1, artifact=1, digest="sha256:" + "e"*64)
+        proof["release"] = bind_release(review, proof, "d"*40, resolve=resolve,
+                                        covers=lambda *_: True, validate=lambda message: True)
         self.assertTrue(policy.eligible_done(issue, review, proof))
         for change in (dict(scope="new"), dict(interval="reopened"), dict(criteria={}), dict(id="other"),
                        dict(member="b"*40), dict(release_scope=["api","client"]), dict(target="main")):

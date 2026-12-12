@@ -87,6 +87,78 @@ class RepairTest(unittest.TestCase):
         self.assertIsNone(self.resolve(self.job, members=[self.member, dict(members[1], paths=["lib/another"])]))
         self.assertIsNone(self.resolve(self.job, members=[self.member, dict(members[1], paths=[])]))
 
+    def test_suite_and_aggregation_gate_cannot_be_interchanged(self):
+        step = "test"
+        suite = dict(self.job, name="checks / unit", steps=[dict(name=step, conclusion="failure")])
+        gate = dict(self.job, name="checks / all", id=45,
+                    steps=[dict(name="aggregate", conclusion="failure")])
+        rules = {(suite["name"], step): (["lib/"], "Restore unit behavior and rerun the suite.")}
+        owner = dict(self.member, paths=["lib/source", "docs/readme"], approved_paths=["lib/source"])
+
+        def select(*jobs, member=owner):
+            return policy.identify_repair(
+                self.failure, dict(total_count=len(jobs), jobs=list(jobs)), [member], rules,
+                {(gate["name"], "aggregate")}, require_summary=True)
+
+        task = select(gate, suite)
+        self.assertEqual((task["job"], task["step"], task["job_id"]), (suite["name"], step, 44))
+        self.assertEqual(task["paths"], ["lib/source"])
+        self.assertIsNone(select(suite))
+        self.assertIsNone(select(gate))
+        self.assertIsNone(select(gate, dict(suite, name=gate["name"])))
+        self.assertIsNone(select(gate, dict(suite, name="checks / renamed")))
+        self.assertIsNone(select(gate, suite, dict(gate, id=46)))
+        self.assertIsNone(select(gate, suite, member=dict(owner, approved_paths=["lib/elsewhere"])))
+        self.assertIsNone(select(gate, dict(suite, steps=suite["steps"] + gate["steps"])))
+
+    def test_malformed_attempt_is_held_without_losing_other_jobs(self):
+        for changes in (dict(steps=None), dict(steps=[None]), dict(name=[]),
+                        dict(run_attempt=2.0), dict(run_id=30.0),
+                        dict(steps=self.job["steps"] + [dict(conclusion="cancelled")])):
+            self.assertIsNone(self.resolve(dict(self.job, **changes)))
+        for paths in (["lib/../secret"], "lib/source", [5], ["lib/source", "lib/source"]):
+            self.assertIsNone(self.resolve(self.job, members=[dict(self.member, paths=paths)]))
+        self.assertIsNone(self.resolve(self.job, members=[self.member, None]))
+        self.assertIsNone(self.resolve(self.job, members=[
+            self.member, dict(self.member, issue="EX-2", paths=["docs/test"])]))
+
+    def test_changes_requested_after_ci_are_bound_to_one_quarantined_revision(self):
+        source = self.posted["head"]
+        review = dict(source=source, ids=[42], paths=["lib/source", "docs/notes"],
+                      confirmed_paths=["lib/source"], requires_owner=False, digest="a"*64)
+        task = dict(self.failure, kind="changes_requested", issue="EX-1", tracker_id="id",
+                    member=self.member["head"], interval="t", lineage_verified=True,
+                    source=source, review=review, criteria="Verify the independent regression.")
+
+        def claim(value, current):
+            return policy.claim_repair(self.posted, value, self.claim,
+                                       current_review=current, **self.context)
+
+        self.assertEqual(policy.failure_action(task, 0), "repair")
+        self.assertNotIn("job_id", task)
+        self.assertEqual(claim(task, review)["repair_count"], 1)
+        self.assertIsNone(claim(task, None))
+        self.assertIsNone(claim(task, dict(review, ids=[43])))
+        self.assertIsNone(claim(task, dict(review, digest="b"*64)))
+        for change in (dict(ids=[]), dict(ids=[42, 42]), dict(ids=[True]), dict(source="c"*40),
+                       dict(digest=None), dict(digest="a"*63), dict(digest="Z"*64),
+                       dict(confirmed_paths=["lib/elsewhere"]), dict(confirmed_paths=[]),
+                       dict(paths=["lib/../secret"]), dict(requires_owner=True), dict(body="raw comment")):
+            observed = dict(review, **change)
+            invalid = dict(task, review=observed)
+            self.assertEqual(policy.failure_action(invalid, 0), "unverified")
+            self.assertIsNone(claim(invalid, observed))
+        for change in (dict(lineage_verified=False), dict(attempt=False), dict(criteria=""),
+                       dict(candidate=dict(self.failure["candidate"], head="b"*40))):
+            self.assertIsNone(claim(dict(task, **change), review))
+        with tempfile.TemporaryDirectory() as directory:
+            sent = []
+            dispatch = lambda action, item: sent.append(item["review"]["ids"])
+            self.assertEqual(policy.act_once(directory, task, 0, dispatch), "repair")
+            updated = dict(task, review=dict(review, ids=[43]))
+            self.assertEqual(policy.act_once(directory, updated, 0, dispatch), "reconcile")
+            self.assertEqual(sent, [[42]])
+
     def test_incomplete_untrusted_or_wrong_attempt(self):
         self.assertIsNone(self.resolve(self.job, total=2))
         self.assertIsNone(self.resolve(self.job, self.job))

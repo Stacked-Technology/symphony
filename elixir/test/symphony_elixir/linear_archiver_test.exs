@@ -210,6 +210,55 @@ defmodule SymphonyElixir.LinearArchiverTest do
     assert {:error, :check_failed} = Archiver.sweep(@tracker, nil, @now, request)
   end
 
+  test "exact Done scopes every page to the state ID and completion cutoff" do
+    tracker = Map.put(@tracker, :archive_done_state_id, "d")
+
+    request = fn query, vars, _ ->
+      assert query =~ "state: {id: {eq: $state}}"
+      assert query =~ "completedAt: {lte: $cutoff}"
+      refute query =~ "canceledAt"
+      assert %{project: "example", state: "d", cutoff: @cutoff} = vars
+      if vars.after == nil, do: page([], "more"), else: page([], nil)
+    end
+
+    assert :ok = Archiver.sweep(tracker, "write", @now, request)
+  end
+
+  @tag :tmp_dir
+  test "a conflicting time receipt holds just that issue across sweeps", %{tmp_dir: dir} do
+    tracker = Map.merge(@tracker, %{archive_done_state_id: "s", time_dir: dir})
+    [blocked, ready] = MapSet.to_list(MapSet.new(["first", "second"]))
+    key = :crypto.hash(:sha256, Jason.encode!([blocked, @cutoff])) |> Base.encode16(case: :lower)
+    path = Path.join([dir, "intervals", key <> ".json"])
+    File.mkdir_p!(Path.dirname(path))
+    File.write!(path, "existing")
+
+    request = fn q, vars, _ ->
+      cond do
+        q =~ "ArchiveCandidates" ->
+          page([blocked, ready], nil)
+
+        q =~ "ArchiveCheck" ->
+          data =
+            Map.merge(issue(vars.id), %{
+              "identifier" => "EX-2",
+              "stateHistory" => %{"nodes" => [%{"stateId" => "s", "startedAt" => @cutoff, "endedAt" => nil}]}
+            })
+
+          {:ok, %{"data" => %{"issue" => data}}}
+
+        q =~ "ArchiveTerminal" ->
+          assert vars.id == ready
+          send(self(), :independent_archive)
+          archive_reply(%{"id" => ready, "archivedAt" => DateTime.to_iso8601(@now)})
+      end
+    end
+
+    assert {:error, :receipt_unavailable} = Archiver.sweep(tracker, "write", @now, request)
+    assert_received :independent_archive
+    assert File.read!(path) == "existing"
+  end
+
   @tag :tmp_dir
   test "exact Done uses the current continuous interval, records manual time before archiving and rechecks", %{tmp_dir: dir} do
     tracker = Map.merge(@tracker, %{archive_done_state_id: "s", time_dir: dir})
