@@ -5,6 +5,11 @@ trusted release poll. It has no background process or provider credentials.
 Use it in the coordinator that already owns protected releases. Keep intake,
 integration batching and release observation on separate locks and budgets.
 
+When the source branch lacks target history, the optional
+[integration refresh worker](INTEGRATION_REFRESH.md) prepares the reverse
+merge under the same lease and extra worker limit. Enabling release
+scheduling alone leaves refresh off.
+
 ## Activation
 
 1. Pin the scheduler, [queue policy](queue_policy.py) and
