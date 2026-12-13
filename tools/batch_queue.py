@@ -13,7 +13,7 @@ import os
 from pathlib import Path
 import re
 import stat
-from subprocess import SubprocessError
+from subprocess import SubprocessError, TimeoutExpired
 import tempfile
 
 
@@ -116,7 +116,7 @@ def _prepare(directory, binding, plan, now, prepare):
             _require(_oid(result["tree"]) and result["base"] == binding["base"]
                      and result["changesets"] == [i["commit"] for i in plan])
             receipt.update(state="passed", tree=result["tree"])
-    except (OSError, TimeoutError):
+    except (OSError, TimeoutError, TimeoutExpired):
         if count == 3:
             receipt.update(state="exhausted")
     except Exception:

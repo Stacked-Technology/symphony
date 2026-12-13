@@ -101,6 +101,8 @@ defmodule SymphonyElixir.OperatorGitRunnerTest do
   end
 
   defp runner(script, body, timeout \\ 2_000) do
+    # A timed-out process may still hold its executable open on Linux.
+    script = "#{script}-#{System.unique_integer([:positive])}"
     File.write!(script, "#!/bin/sh\n" <> body <> "\n")
     File.chmod!(script, 0o700)
     {:ok, run} = OperatorGitRunner.new(settings(script, timeout))

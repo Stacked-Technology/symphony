@@ -29,6 +29,7 @@ integration batching and release observation on separate locks and budgets.
   "source": "integration",
   "target": "main",
   "interval_seconds": 3600,
+  "release_assistant": true,
   "window": {"start": "22:00", "end": "02:00"}
 }
 ```
@@ -46,7 +47,8 @@ from release_schedule import tick
 
 status = tick(config, private_directory, now=utc_epoch_seconds,
               capture=capture, advance=advance, observe=observe,
-              handoff=enqueue_triage, decision=record_owner_decision)
+              assist=prepare_checklist, handoff=investigate_failure,
+              decision=record_owner_decision)
 ```
 
 ## Trusted callback contract
@@ -86,11 +88,41 @@ status = tick(config, private_directory, now=utc_epoch_seconds,
   ID. Include the exact decision and evidence in a private escalation. For
   a verified failure include `failure` with `kind` of `validation` or
   `delivery`, positive `run_id` and `attempt` in the advance or observation
-  result. `handoff(payload)` may enqueue one read-only agent investigation
+  result. `handoff(payload)` may run one read-only agent investigation
   for the snapshot and return a decision ID. It receives only identifiers,
   hashes and the failure kind. Give it no release authority, credentials or
   ability to clear a hold. Any resulting scoped repair must go back through
   normal implementation, integration, review and validation.
+
+## One extra release assistant
+
+Set `release_assistant` to the boolean `true` and supply `assist(payload)`
+to prepare a checklist for an eligible snapshot before the first publication.
+The option defaults to off. Use the same private directory for targets
+sharing one assistant. Routine preparation and failure investigation share
+one nonblocking file lock there. Neither consumes an implementation slot.
+Four implementers can keep working during a release assessment.
+
+The scheduler passes only `repository`, `source`, `target`, `head`, `base`,
+`tree`, `count` and the boolean `reviewed`. It skips empty, held, occupied,
+restricted, conflicting, behind and already active candidates. An unreviewed
+snapshot may get a checklist but still needs independent review. A later
+approval of the same revisions reuses the assessment.
+
+Run the callbacks synchronously with a bounded timeout. Recheck live refs,
+the current window and holds before launching. Keep the agent read-only
+and credential-free. Finish or stop it before returning so the lock covers
+its full lifetime. Use a private store for the checklist and return its
+lowercase SHA-256 digest. The tick exposes `assistant.state` as `assessed`
+with a receipt, `busy`, `unavailable` or `reserved` for an unconfirmed
+attempt. A busy assistant never delays another target. A lost response
+cannot trigger another launch for the same snapshot. Check the private
+record before assuming any work finished.
+
+Assistant output never influences approval, publication, checks or merge.
+The protected coordinator revalidates all gates at each write. The PR and
+any verified merge are saved before failure triage so interruption cannot
+orphan a release.
 
 ## Restart and recovery
 
