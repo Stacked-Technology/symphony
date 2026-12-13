@@ -131,6 +131,35 @@ def _retired(config, current, seen):
             and seen.get("tree") == snap["tree"])
 
 
+def _agent(directory, key, payload, callback):
+    """Share one advisory slot across targets without waiting for capacity."""
+    flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(directory / "assistant.lock", flags, 0o600), "r+") as lock:
+        _check(os.fstat(lock.fileno()))
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return "busy", None
+        if not _POLICY["reserve"](directory, key, payload):
+            return "reserved", None
+        return "finished", callback(payload)
+
+
+def _assist(directory, config, key, snap, reviewed, assist):
+    data = {k: config[k] for k in ("repository", "source", "target")}
+    data.update(head=snap["integration"], base=snap["main"], tree=snap["tree"],
+                count=snap["count"], reviewed=reviewed)
+    try:
+        state, ref = _agent(directory, ["checklist", key], data, assist)
+    except Exception:
+        return {"state": "unavailable"}
+    if state != "finished":
+        return {"state": state}
+    if not isinstance(ref, str) or not re.fullmatch("[0-9a-f]{64}", ref):
+        return {"state": "unavailable"}
+    return {"state": "assessed", "receipt": ref}
+
+
 def _triage(directory, config, current, failure, handoff):
     """At most one non-authoritative investigation for this exact release."""
     if (not callable(handoff) or not isinstance(failure, dict)
@@ -147,12 +176,10 @@ def _triage(directory, config, current, failure, handoff):
         data["merge"] = current["merge"]
     if any(k in failure and failure[k] != v for k, v in data.items()):
         return None
-    if _POLICY["reserve"](directory, ["triage", current["key"]], data):
-        return handoff(data)
-    return None
+    return _agent(directory, ["triage", current["key"]], data, handoff)[1]
 
 
-def tick(config, directory, *, now, capture, advance, observe, handoff=None, decision=None):
+def tick(config, directory, *, now, capture, advance, observe, handoff=None, decision=None, assist=None):
     """Run at most one protected coordinator step. All callbacks are trusted.
 
     See RELEASE_SCHEDULE.md for callback contracts and the durable store.
@@ -202,6 +229,9 @@ def tick(config, directory, *, now, capture, advance, observe, handoff=None, dec
                 result["next_due"] = record.get("retry_at", record["due"])
             if snap:
                 result["snapshot"] = snap
+                checklist = record.get("assistant")
+                if checklist and checklist["key"] == _identity(scope, config["source"], snap):
+                    result["assistant"] = checklist["status"]
             if number:
                 result["pr"] = number
             if active and active.get("merge"):
@@ -241,6 +271,9 @@ def tick(config, directory, *, now, capture, advance, observe, handoff=None, dec
             return hold("observation unavailable", failed=True)
 
         def triage(reply):
+            # A classifier may be interrupted after the first PR or merge
+            # observation. Never lose that identity on the following tick.
+            _write(path, record)
             try:
                 ref = _triage(directory, config, active, reply["failure"], handoff)
             except Exception:
@@ -327,15 +360,25 @@ def tick(config, directory, *, now, capture, advance, observe, handoff=None, dec
         if raw.get("held") is not False:
             return hold("release hold")
         view = dict(raw)
-        if view.get("pr"):
+        if view.get("pr") is not None:
             pr = view["pr"]
-            if not isinstance(pr, dict) or (number and pr.get("number", number) != number):
+            if (not isinstance(pr, dict) or not _positive(pr.get("number", number))
+                    or (number and pr.get("number", number) != number)
+                    or pr.get("head") != snap["integration"] or pr.get("base") != snap["main"]):
                 return hold("stale")
             if not number and raw.get("owned") is not True:
                 return finish("occupied")
         elif number:
             view["pr"] = {"head": snap["integration"], "base": snap["main"]}
         action = _POLICY["release_action"](view)
+        if (not active and not view.get("pr") and not raw.get("occupied")
+                and config.get("release_assistant") is True and callable(assist)
+                and snap["contains_main"] and not snap["conflict"] and not snap["excluded_changes"]
+                and type(raw.get("reviewed")) is bool):
+            prior = record.get("assistant", {})
+            if prior.get("key") != key or prior["status"]["state"] == "busy":
+                status = _assist(directory, config, key, snap, raw["reviewed"], assist)
+                record["assistant"] = {"key": key, "status": status}
         if action in ("owner_review", "refresh_or_review", "stale"):
             return hold(action)
         if raw.get("occupied"):
@@ -345,6 +388,10 @@ def tick(config, directory, *, now, capture, advance, observe, handoff=None, dec
         if not active:
             active = dict(key=key, source=config["source"], snapshot=snap)
             record["current"] = active
+        if not number and view.get("pr"):
+            # An interrupted merge may move the target before the next
+            # capture. Observe the exact owned PR first on restart.
+            number = active["pr"] = view["pr"]["number"]
         # A crash here leaves an obligation to reconcile the same snapshot.
         # The publisher separately reserves every distinct provider operation.
         _write(path, record)

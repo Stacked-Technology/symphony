@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+from subprocess import CalledProcessError, TimeoutExpired
 from tempfile import TemporaryDirectory
 from threading import Barrier
 import unittest
@@ -117,6 +118,26 @@ class QueueTest(unittest.TestCase):
                   for t in (1000, 1059, 1060, 1359, 1360, 3000)]
         self.assertEqual(["backoff"] * 4 + ["exhausted"] * 2, states)
         self.assertEqual([self.first] * 3, self.calls)
+
+    def test_subprocess_timeout_retries_only_the_affected_plan(self):
+        ready = plan(3, "gamma")
+
+        def check(base, items):
+            result = self.prepare(base, items)
+            if items == self.first:
+                raise TimeoutExpired(["git", "diff"], timeout=8)
+            if items == self.next:
+                raise CalledProcessError(1, ["git", "diff", "--check"])
+            return result
+
+        for now, state, tries in ((1000, "backoff", 1), (1059, "backoff", 1),
+                                  (1060, "backoff", 2), (1359, "backoff", 2),
+                                  (1360, "exhausted", 3), (3000, "exhausted", 3)):
+            result = self.tick(plans=[self.first, self.next, ready], now=now, prepare=check)
+            self.assertEqual([(state, tries), ("failed", 1), ("passed", 1)],
+                             [(r["state"], r["tries"]) for r in result["rows"]])
+            self.assertEqual(ready, result["selected"])
+        self.assertCountEqual(["T-1"] * 3 + ["T-2", "T-3"], self.calls)
 
     def test_refuse_receipt_for_another_revision(self):
         def changed(base, plan):
