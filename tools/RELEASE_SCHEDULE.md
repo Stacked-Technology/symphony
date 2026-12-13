@@ -18,7 +18,9 @@ integration batching and release observation on separate locks and budgets.
    private.
 3. Call `tick` under the existing release lease. Use the existing supervisor's
    clock, with a poll shorter than the window. Enable scheduling explicitly
-   after verifying the adapter. An example operator configuration follows.
+   after verifying the adapter. Put live provider reads inside the callbacks
+   so skipped polls, backoff and exhausted targets do not repeat those reads.
+   An example operator configuration follows.
 
 ```json
 {
@@ -113,7 +115,17 @@ waits for a subsequent due tick. The retired snapshot cannot be republished.
 A previously verified merge stays under delivery observation.
 
 After two read retries with 60 and 300 second backoffs the target pauses
-for an operator. Under the same exclusive lease, verify provider state,
+for an operator. Closing the window or observing a pending PR outside it
+does not replenish the retry budget. Outside the window the poll omits
+`next_due` instead of advertising an expired deadline. Keep using the
+supervisor clock. The scheduler commits the hold before
+asking for an owner decision. A callback exception returns
+`decision_unavailable: true` without recording error text. After a crash,
+an exhausted target can have no decision ID. Route the recorded hold for
+review without replaying the provider operation. If the first snapshot never
+resolved, report the repository and target without claiming a revision.
+
+Under the same exclusive lease, verify provider state,
 the pending PR, reservations and any applied changes before clearing
 `errors`, `retry_at` and `blocked` in the target record. Preserve all active
 identity, completion and triage records. If ownership or drift remains

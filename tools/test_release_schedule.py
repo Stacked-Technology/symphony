@@ -273,8 +273,95 @@ class Schedule(unittest.TestCase):
         self.assertEqual(self.calls.count("lost"), 3)
         self.assertNotIn("private", json.dumps([p.read_text() for p in self.store.glob("*.json")]))
 
+    def test_exhaustion_survives_failed_owner_decision_and_restart(self):
+        self.tick()
+        failures, decisions = [], []
+
+        def unavailable(snapshot, pr):
+            failures.append(pr)
+            raise TimeoutError("private provider response")
+
+        def escalate(snapshot, reason, pr):
+            decisions.append((snapshot["tree"], reason, pr))
+            raise OSError("private escalation failure")
+
+        for after in (1, 61, 361, 661, 961):
+            result = self.tick(after, observe=unavailable, decision=escalate)
+        self.assertEqual(failures, [27] * 3)
+        self.assertEqual(decisions, [(self.snap["tree"], "observation unavailable", 27)])
+        self.assertEqual(result["action"], "observation unavailable")
+        self.assertTrue(result["decision_unavailable"])
+        self.assertNotIn("decision", result)
+        self.assertEqual(self.restart(1000), result)
+        self.assertNotIn("private", "".join(p.read_text() for p in self.store.glob("*.json")))
+
+    def test_crash_during_escalation_cannot_reopen_target(self):
+        def lost(*args):
+            raise TimeoutError
+
+        def interrupted(*args):
+            raise KeyboardInterrupt
+
+        for after in (0, 60):
+            self.assertEqual(self.tick(after, advance=lost)["action"], "backoff")
+        with self.assertRaises(KeyboardInterrupt):
+            self.tick(360, advance=lost, decision=interrupted)
+        self.calls.clear()
+        self.assertEqual(self.restart(900)["action"], "observation unavailable")
+        self.assertFalse(self.calls)
+
+    def test_closed_window_keeps_unresolved_publication_errors(self):
+        self.check_window_budget(adopted=False)
+
+    def test_pending_pr_outside_window_does_not_clear_advance_errors(self):
+        self.tick()
+        self.check_window_budget(adopted=True)
+
+    def check_window_budget(self, adopted):
+        self.cfg["window"] = {"start": "02:00", "end": "02:05"}
+        attempts = []
+
+        def lost(snap, action):
+            attempts.append(action)
+            raise TimeoutError
+
+        for day in (0, 86400):
+            self.assertEqual(self.tick(day + 1, advance=lost)["action"], "backoff")
+            self.calls.clear()
+            self.assertEqual(self.restart(day + 301)["action"], "outside window")
+            self.assertEqual(self.calls, [("observe", 27)] if adopted else [])
+        result = self.tick(172801, advance=lost)
+        self.assertEqual(result["action"], "observation unavailable")
+        self.assertEqual(self.restart(259201), result)
+        self.assertEqual(len(attempts), 3)
+
+    def test_failed_review_notification_respects_interval(self):
+        self.snap["reviewed"] = False
+
+        def unavailable(*args):
+            raise OSError
+
+        result = self.tick(decision=unavailable)
+        self.assertEqual(result["action"], "refresh_or_review")
+        self.assertTrue(result["decision_unavailable"])
+        self.assertEqual(self.restart(1)["action"], "not due")
+        self.assertEqual(self.restart(900)["decision"], "decision-refresh_or_review")
+
     def test_different_targets_have_independent_slots(self):
         self.tick()
         self.cfg["target"] = "other"
         self.tick(1)
         self.assertEqual([c[0] for c in self.calls if isinstance(c, tuple)], ["publish", "publish"])
+
+    def test_closed_window_never_advertises_expired_retry(self):
+        self.cfg["window"] = {"start": "02:00", "end": "02:05"}
+
+        def lost(*args):
+            raise TimeoutError
+
+        self.assertEqual(self.tick(advance=lost)["next_due"], self.now + 60)
+        skipped = self.restart(301)
+        self.assertEqual(skipped["action"], "outside window")
+        self.assertEqual(skipped["snapshot"]["tree"], self.snap["tree"])
+        self.assertNotIn("next_due", skipped)
+        self.assertEqual(self.tick(86400, advance=lost)["next_due"], self.now + 86700)

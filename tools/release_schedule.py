@@ -183,17 +183,23 @@ def tick(config, directory, *, now, capture, advance, observe, handoff=None, dec
             return {"action": "backoff", "next_due": record["retry_at"]}
         active = record["current"]
         allowed = in_window(config, now)
-        if not active and (not allowed or now < record["due"]):
-            return {"action": "not due" if allowed else "outside window", "next_due": record["due"]}
+        if not active and not allowed:
+            return {"action": "outside window"}
+        if not active and now < record["due"]:
+            return {"action": "not due", "next_due": record["due"]}
         record["at"] = now
         snap = active["snapshot"] if active else None
         number = active.get("pr") if active else None
 
         def finish(action, *, decision_id=None, run=None, failed=False):
-            if not failed:
+            # A closed window can observe a pending PR, but cannot reconcile
+            # an uncertain publication or advance. Keep its retry budget.
+            if not failed and action != "outside window":
                 record.pop("errors", None)
                 record.pop("retry_at", None)
-            result = {"action": action, "next_due": record.get("retry_at", record["due"])}
+            result = {"action": action}
+            if action != "outside window":
+                result["next_due"] = record.get("retry_at", record["due"])
             if snap:
                 result["snapshot"] = snap
             if number:
@@ -211,9 +217,20 @@ def tick(config, directory, *, now, capture, advance, observe, handoff=None, dec
             return result
 
         def hold(reason, ref=None, *, failed=False):
+            # Persist ownership, cadence and any exhausted budget before a
+            # notification can time out or interrupt the coordinator.
+            result = finish(reason, decision_id=ref, failed=failed)
             if not ref and decision and snap:
-                ref = decision(dict(snap), reason, number)
-            return finish(reason, decision_id=ref, failed=failed)
+                try:
+                    ref = decision(dict(snap), reason, number)
+                except Exception:
+                    result["decision_unavailable"] = True
+                if ref:
+                    result["decision"] = ref
+                if failed:
+                    record["blocked"] = result
+                    _write(path, record)
+            return result
 
         def failed_step():
             record["errors"] = record.get("errors", 0) + 1
