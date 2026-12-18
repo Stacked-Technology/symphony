@@ -139,13 +139,15 @@ def recover(directory, base, source):
     head = (work / ".git/HEAD").read_text().strip()
     _commits(head)
     tree, paths = _merge(work, base, source)
-    if paths and head == base:
+    # A returning pair can have a detached resolution and a saved inventory.
+    # Recover only the hold. The coordinator must recheck both approvals.
+    if paths and (head == base or os.path.lexists(work.parent / "conflicts.json")):
         return {"state": "conflict", "paths": paths}
     _check(verify(directory, base, source, head, tree))
     return {"state": "ready", "head": head, "tree": tree}
 
 
-def verify(directory, base, source, head, tree):
+def verify(directory, base, source, head, tree, *, conflicts=None):
     """Authenticate the detached candidate against independently recorded IDs."""
     try:
         _commits(base, source, head, tree)
@@ -155,7 +157,19 @@ def verify(directory, base, source, head, tree):
         _check(hashlib.sha1(f"commit {len(raw)}\0".encode() + raw).hexdigest() == head)
         _check(raw.startswith(f"tree {tree}\nparent {base}\nparent {source}\nauthor ".encode()))
         _check(_git(work, "merge-base", base, source).strip() != source.encode())
-        _check(_merge(work, base, source) == (tree, []))
+        automatic, paths = _merge(work, base, source)
+        if conflicts is None:
+            _check(not paths and tree == automatic)
+        else:
+            # Compare only. Never use Git's unresolved tree as a candidate.
+            _check(paths and paths == conflicts)
+            changed = _git(work, "diff-tree", "--no-commit-id", "--no-renames", "-r",
+                           "--name-only", "-z", automatic, tree)
+            _check(changed.endswith(b"\0") and
+                   sorted(changed[:-1].split(b"\0")) == sorted(map(os.fsencode, paths)))
+            # A change of mode or marker labels alone does not resolve text.
+            _git(work, "-c", "core.whitespace=-blank-at-eol,-blank-at-eof,-space-before-tab",
+                 "diff-tree", "--check", "--no-renames", "-r", base, tree)
         _check(all(line.startswith(b"H ") for line in _git(work, "ls-files", "-v", "-z").split(b"\0") if line))
         return not _git(work, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching")
     except (OSError, ValueError, TypeError, subprocess.SubprocessError):
