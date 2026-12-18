@@ -24,7 +24,9 @@ def _private(path):
 
 
 def _exact(receipt, request):
-    return (isinstance(receipt, dict) and all(receipt.get(k) == v for k, v in request.items()))
+    return isinstance(receipt, dict) and all(
+        k in receipt and type(receipt[k]) is type(v) and receipt[k] == v for k, v in request.items()
+    )
 
 
 def _verified(receipt, request, snap):
@@ -39,8 +41,15 @@ def _verified(receipt, request, snap):
                  else receipt.get("verified_descendant") == snap["integration"]))
 
 
+def _inventory(work):
+    fd = os.open(work / "conflicts.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as f:
+        _check(os.fstat(f.fileno()))
+        return json.load(f)
+
+
 def tick(config, directory, *, now, capture, owner, mirror, name, email,
-         review=None, enqueue=None, landing=None):
+         review=None, enqueue=None, landing=None, resolution=None):
     """Call under the release lease. Never wait for a worker, CI or approval."""
     if (not isinstance(config, dict) or config.get("enabled") is not True
             or config.get("integration_refresh") is not True):
@@ -129,7 +138,11 @@ def tick(config, directory, *, now, capture, owner, mirror, name, email,
                         return finish("reconcile", key=key, **identity)
                 if result["state"] == "conflict":
                     paths = result["paths"]
-                    _write(work / "conflicts.json", paths)
+                    if os.path.lexists(work / "conflicts.json"):
+                        if _inventory(work) != paths:
+                            return finish("reconcile", key=key, **identity)
+                    else:
+                        _write(work / "conflicts.json", paths)
                     # Keep even unusually long or non-UTF8 names out of the bounded journal.
                     result = dict(state="conflict", count=len(paths), digest=_policy["digest"](paths),
                                   paths=paths if len(json.dumps(paths)) <= 8192 else [])
@@ -145,23 +158,51 @@ def tick(config, directory, *, now, capture, owner, mirror, name, email,
                 current["checked"] = True
 
             result = current["result"]
-            if result["state"] == "conflict":
-                return finish("conflict", key=key, **result, **identity)
-            if result["state"] != "ready":
+            resolving = result["state"] == "conflict"
+            if resolving:
+                # The scope owner's resolution is separate from independent PR review.
+                claim = dict(identity, key=key, conflict_count=result["count"], conflict_digest=result["digest"])
+                approved = resolution(dict(claim)) if resolution else None
+                if not _exact(approved, claim) or approved.get("approved") is not True:
+                    return finish("conflict", key=key, **result, **identity)
+                request = dict(claim, head=approved.get("head"), tree=approved.get("tree"))
+            elif result["state"] == "ready":
+                request = current["request"]
+                if not _exact(request, dict(identity, key=key, head=result["head"], tree=result["tree"])):
+                    return finish("verification mismatch")
+            else:
                 return finish("stale", key=key)
-            request = current["request"]
-            if not _exact(request, dict(identity, key=key, head=result["head"], tree=result["tree"])):
+
+            def verified():
+                conflicts = None
+                if resolving:
+                    try:
+                        conflicts = _inventory(work)
+                    except (OSError, ValueError):
+                        return False
+                    if (not isinstance(conflicts, list) or len(conflicts) != result["count"]
+                            or _policy["digest"](conflicts) != result["digest"]
+                            or result["paths"] not in ([], conflicts)):
+                        return False
+                return _worker["verify"](work, identity["base"], identity["source"],
+                                         request["head"], request["tree"], conflicts=conflicts)
+
+            if resolving and not verified():
                 return finish("verification mismatch")
             clearance = review(dict(request)) if review else None
-            if (not _exact(clearance, request) or clearance.get("approved") is not True or not enqueue):
+            # A generic approval cannot clear a manual resolution. The trusted
+            # adapter owns the repository's path policy and separate approvals.
+            if (not _exact(clearance, request) or clearance.get("approved") is not True or not enqueue
+                    or (resolving and clearance.get("trusted_inputs_tree") != request["tree"])):
                 return finish("review required", request=request)
-            if not _worker["verify"](work, request["base"], request["source"], request["head"], request["tree"]):
+            if not verified():
                 return finish("verification mismatch", request=request)
             blocked = available(snap)
             if blocked:
                 return blocked
             # A lost reply means readback only. The existing broker must also
             # check live owner, review, refs, window and gates under its lock.
+            current["request"] = request
             current["submitted"] = True
             finish("reconcile", request=request)
             reply = enqueue(dict(request), work / "work")

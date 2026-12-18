@@ -60,6 +60,42 @@ disable further refresh work without erasing a request.
   Let the regular schedule reevaluate it under existing holds and cadence.
   No release, deployment or delivery evidence follows from a refresh.
 
+## Owner-reviewed conflicts
+
+Conflicts remain on hold by default. A trusted coordinator can supply
+an optional `resolution(claim)` reader to `tick`. Under the release lease,
+the scope owner must review every saved path and leave the resolved
+two-parent commit detached in the same private `work/` checkout. Preserve
+the reservation and `conflicts.json`. Never use the unresolved tree as a
+candidate. The worker checks that the resolved tree differs from Git's
+automatic result at exactly the conflicted paths and rejects new text
+conflict markers. Resolutions that keep a provisional file unchanged,
+including some binary or modify/delete choices, stay held. Other changes require
+a separate reviewed change and a new pair of tips.
+
+The claim contains `repository`, `target`, `upstream`, `base`, `source`,
+`key`, `conflict_count` and `conflict_digest`. The digest covers the full
+ordered path list using the queue policy digest. Return the exact claim
+plus `head`, `tree` and `approved=True` only from an authenticated, current
+scope-owner decision binding all of those values. Return `None` otherwise.
+Never derive approval from a checkout, a PR description or a previous
+request. Preserve the count and digest in all further receipts.
+
+The independent `review` and protected `enqueue` callbacks are still
+required. For a conflict resolution, the independent review receipt must
+also include `trusted_inputs_tree` equal to the exact reviewed tree ID.
+The trusted adapter supplies this field only after checking the full
+candidate and conflict list against the repository's protected file rules.
+Require separate authenticated coverage of any restricted workflows,
+actions, admission code or other trusted inputs, including a choice to
+retain the target version. Withhold the field on incomplete coverage.
+Copying a request or relying on the scope owner's approval cannot establish
+this evidence. Clean automatic merges retain the existing review contract.
+
+Recheck both approvals and the verified checkout under the broker
+lock alongside the ordinary gates. Keep private paths out of published
+evidence. After submission use only the original request for readback.
+
 ## Recovery and privacy
 
 The worker shares the single nonblocking assistant lease. It makes one

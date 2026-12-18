@@ -76,6 +76,99 @@ class Coordinator(unittest.TestCase):
         self.assertEqual(self.approve(), receipt)
         self.assertFalse(self.sent)
 
+        # The scope owner resolves the conflict in the private detached checkout.
+        work, = self.store.glob("refresh/*/*/work")
+        base, source = self.snap["integration"], self.snap["main"]
+        tree = self.snap["tree"]
+
+        def commit(first, second, resolved):
+            head = self.repo.git("commit-tree", resolved, "-p", first, "-p", second,
+                                 "-m", "owner resolution", repo=work)
+            self.repo.git("checkout", "-q", "--detach", head, repo=work)
+            return dict(head=head, tree=resolved)
+
+        def resolution(q):
+            return dict(q, **candidate, approved=True)
+
+        candidate = commit(source, base, tree)
+        self.assertEqual(self.approve(resolution=resolution)["action"], "verification mismatch")
+        # Even an approved tree cannot discard the unrelated integration file.
+        candidate = commit(base, source, self.repo.git("rev-parse", source + "^{tree}", repo=work))
+        self.assertEqual(self.approve(resolution=resolution)["action"], "verification mismatch")
+        # Staging a merge with HEAD labels changes the provisional blob but leaves markers.
+        self.repo.git("checkout", "-q", "--detach", base, repo=work)
+        (work / "other").write_text("<<<<<<< HEAD\ndifferent\n=======\nmain\n>>>>>>> source\n")
+        self.repo.git("add", "other", repo=work)
+        candidate = commit(base, source, self.repo.git("write-tree", repo=work))
+        self.assertEqual(self.run_tick(resolution=resolution)["action"], "verification mismatch")
+        candidate = commit(base, source, tree)
+        self.assertEqual(self.approve(), receipt)
+        inventory = work.parent / "conflicts.json"
+        contents = inventory.read_bytes()
+        inventory.write_text('["unrelated"]')
+        self.assertEqual(self.approve(resolution=resolution)["action"], "verification mismatch")
+        inventory.write_bytes(contents)
+        for change in (dict(approved=1), dict(source=base), dict(base=source), dict(conflict_digest="f"*64),
+                       dict(conflict_count=True), dict(key="a"*64)):
+            self.assertEqual(self.approve(resolution=lambda q: dict(resolution(q), **change)), receipt)
+        for change in (dict(head=base), dict(tree="f"*40)):
+            result = self.run_tick(resolution=lambda q: dict(resolution(q), **change))
+            self.assertEqual(result["action"], "verification mismatch")
+        self.assertEqual(self.approve(resolution=resolution, review=None)["action"], "review required")
+        with patch.dict(self.cfg, target="other"), patch.dict(self.snap, contains_main=True, main=base):
+            self.assertEqual(self.run_tick()["action"], "current")
+        self.assertEqual(self.approve(), receipt)
+
+        def wrong_tree(q):
+            return dict(q, tree="f"*40, approved=True, trusted_inputs_tree=tree)
+
+        def reviewed(q):
+            return dict(q, approved=True, trusted_inputs_tree=tree)
+
+        self.assertEqual(self.approve(resolution=resolution, review=wrong_tree)["action"], "review required")
+        self.assertEqual(self.approve(resolution=resolution, review=reviewed, owner=lambda s: "manual")["action"], "occupied")
+        self.assertFalse(self.sent)
+
+        def accept(q, checkout):
+            self.sent.append((q, checkout))
+            return dict(q, accepted=True)
+
+        status = self.approve(resolution=resolution, review=reviewed, enqueue=accept)
+        self.assertEqual(status["action"], "awaiting protected integration")
+        request = status["request"]
+        self.assertEqual(self.sent, [(request, work)])
+        self.assertEqual(request["conflict_digest"], receipt["digest"])
+        self.assertEqual(request["conflict_count"], 1)
+        self.assertEqual(self.approve(resolution=resolution)["action"], "reconcile")
+        self.assertEqual(len(self.sent), 1)
+
+    def test_workflow_resolution_needs_review_of_exact_trusted_inputs(self):
+        workflow = ".github/workflows/ci.yml"
+        for ref, runner in (("integration", "first"), ("main", "second")):
+            self.repo.git("checkout", "-q", "--detach", self.snap[ref])
+            (self.repo.mirror / workflow).parent.mkdir(parents=True, exist_ok=True)
+            self.snap[ref] = self.repo.commit({workflow: f"name: {runner}\n"})
+        base, source = self.snap["integration"], self.snap["main"]
+        self.snap.update(tree=self.repo.git("rev-parse", base + "^{tree}"), excluded_changes=True)
+        self.assertEqual(self.run_tick()["paths"], [workflow])
+        work, = self.store.glob("refresh/*/*/work")
+        (work / workflow).write_text("name: reviewed\n")
+        self.repo.git("checkout", source, "--", "other", repo=work)
+        self.repo.git("add", workflow, repo=work)
+        tree = self.repo.git("write-tree", repo=work)
+        head = self.repo.git("commit-tree", tree, "-p", base, "-p", source, "-m", "resolved", repo=work)
+        self.repo.git("checkout", "-q", "--detach", head, repo=work)
+
+        def resolution(q):
+            return dict(q, head=head, tree=tree, approved=True)
+
+        self.assertEqual(self.approve(resolution=resolution)["action"], "review required")
+        for wrong in (self.snap["tree"], True):
+            status = self.approve(resolution=resolution,
+                                  review=lambda q: dict(q, approved=True, trusted_inputs_tree=wrong))
+            self.assertEqual(status["action"], "review required")
+        self.assertFalse(self.sent)
+
     def test_drift_before_dispatch_and_after_review(self):
         for key in ("integration", "main"):
             saved = self.snap[key]
