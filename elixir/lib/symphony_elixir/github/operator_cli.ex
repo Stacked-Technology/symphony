@@ -172,11 +172,7 @@ defmodule SymphonyElixir.GitHub.OperatorCli do
 
     case state.runner.(@env, args, state.timeout) do
       {:ok, data} when is_binary(data) and byte_size(data) <= @max_output ->
-        case Jason.decode(data) do
-          {:ok, body} when is_map(body) -> {:ok, body}
-          {:ok, body} when is_list(body) and method == "GET" and path == state.rules -> {:ok, body}
-          _ -> {:error, :unknown}
-        end
+        decode_response(data, method == "GET" and path == state.rules)
 
       {:error, :timeout} ->
         {:error, :timeout}
@@ -188,6 +184,14 @@ defmodule SymphonyElixir.GitHub.OperatorCli do
     _ -> {:error, :unknown}
   catch
     _, _ -> {:error, :unknown}
+  end
+
+  defp decode_response(data, allow_array) do
+    case Jason.decode(data) do
+      {:ok, body} when is_map(body) -> {:ok, body}
+      {:ok, body} when allow_array and is_list(body) -> {:ok, body}
+      _ -> {:error, :unknown}
+    end
   end
 
   defp run_port(executable, argv, timeout) do
