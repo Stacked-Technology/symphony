@@ -65,6 +65,16 @@ defmodule SymphonyElixir.GitHub.OperatorCliTest do
     refute_received {:call, _, _, _}
   end
 
+  test "accepts an array only at the exact pinned effective-branch rules read" do
+    request = client(reply: fn _ -> {:ok, "[]"} end)
+    rules = "/repos/#{@repo}/rules/branches/release%2Fv1.2"
+    assert {:ok, []} = request.(:get, rules, nil)
+    assert {:error, :unknown} = request.(:get, @protection, nil)
+    assert {:error, :out_of_scope} = request.(:get, "/repos/#{@repo}/rules/branches/main", nil)
+    assert {:error, :out_of_scope} = request.(:get, rules <> "?per_page=1", nil)
+    assert {:error, :out_of_scope} = request.(:put, rules, %{})
+  end
+
   test "allows one exact opt-in merge attempt and never repeats a timed-out write" do
     request = client(allow_merge: true, timeout_ms: 12, reply: fn _ -> {:error, :timeout} end)
     assert {:error, :out_of_scope} = request.(:put, @pr, @merge_body)

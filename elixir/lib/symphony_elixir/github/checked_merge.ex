@@ -9,14 +9,16 @@ defmodule SymphonyElixir.GitHub.CheckedMerge do
 
   alias SymphonyElixir.GitHub.BranchName
 
-  @type transport :: (:get | :put, String.t(), map() | nil -> {:ok, map()} | {:error, term()})
+  @type transport :: (:get | :put, String.t(), map() | nil -> {:ok, map() | list()} | {:error, term()})
   @type result :: {:ok, String.t()} | {:error, atom()}
 
   @doc """
   Squash a checked, single-parent candidate by default. Set `:mode` to
   `:merge` to keep its original ancestry, and supply a transport scoped to the
   exact base-to-head compare. Both modes require server-enforced current-base
-  checks because the merge API pins only the head.
+  checks because the merge API pins only the head. For a ruleset-only
+  branch, explicitly pin the application ID for each required context using
+  `:required_check_integrations`; its keys include the primary required check.
 
   Merge mode verifies the exact ordered parents and tree again after the
   write. Strict checks do not pin the target to a particular SHA: if the target
@@ -38,7 +40,7 @@ defmodule SymphonyElixir.GitHub.CheckedMerge do
       branch_path = "#{scope}/branches/" <> URI.encode(target, &URI.char_unreserved?/1)
       paths = {scope, pr_path, branch_path}
       identity = %{repo: repository, target: target, number: number, base: base, head: head, tree: tree, mode: mode}
-      check_and_merge(request, paths, identity, required_check)
+      check_and_merge(request, paths, identity, required_check, Map.get(settings, :required_check_integrations, %{}))
     else
       _ -> {:error, :invalid_merge_scope_or_receipt}
     end
@@ -46,7 +48,7 @@ defmodule SymphonyElixir.GitHub.CheckedMerge do
 
   def run(_settings, _receipt, _request), do: {:error, :invalid_merge_scope_or_receipt}
 
-  defp check_and_merge(request, {scope, pr_path, _branch_path} = paths, identity, required_check) do
+  defp check_and_merge(request, {scope, pr_path, _branch_path} = paths, identity, required_check, integrations) do
     base = identity.base
 
     case read_pr(request, pr_path, identity) do
@@ -54,7 +56,7 @@ defmodule SymphonyElixir.GitHub.CheckedMerge do
         confirm_commit(request, scope, identity, commit)
 
       {:ok, %{"state" => "open", "draft" => false, "base" => %{"sha" => ^base}}} ->
-        merge_open(request, paths, identity, required_check)
+        merge_open(request, paths, identity, required_check, integrations)
 
       _ ->
         {:error, :stale_or_unverified_candidate}
@@ -71,9 +73,9 @@ defmodule SymphonyElixir.GitHub.CheckedMerge do
     end
   end
 
-  defp merge_open(request, {scope, pr_path, branch_path}, %{target: target, base: base, head: head} = identity, required_check) do
+  defp merge_open(request, {scope, pr_path, branch_path}, %{target: target, base: base, head: head} = identity, required_check, integrations) do
     with :ok <- verify_candidate(request, scope, identity),
-         :ok <- verify_protection(request, branch_path, required_check),
+         :ok <- verify_protection(request, scope, branch_path, target, required_check, integrations),
          {:ok, %{"name" => ^target, "commit" => %{"sha" => ^base}}} <- request.(:get, branch_path, nil) do
       body = %{"sha" => head, "merge_method" => Atom.to_string(identity.mode)}
       result = request.(:put, "#{pr_path}/merge", body)
@@ -115,21 +117,67 @@ defmodule SymphonyElixir.GitHub.CheckedMerge do
 
   defp accepted_ancestry?(_request, _scope, _identity, _parents), do: false
 
-  defp verify_protection(request, branch_path, required_check) do
-    with {:ok,
+  defp verify_protection(request, scope, branch_path, target, required_check, integrations) do
+    with true <- valid_integrations?(integrations),
+         {:ok,
           %{
             "enforce_admins" => %{"enabled" => true},
             "allow_force_pushes" => %{"enabled" => false},
             "allow_deletions" => %{"enabled" => false},
-            "required_status_checks" => %{"strict" => true, "checks" => checks}
-          }}
-         when is_list(checks) <- request.(:get, "#{branch_path}/protection", nil),
-         true <- Enum.any?(checks, &match?(%{"context" => ^required_check, "app_id" => id} when is_integer(id) and id > 0, &1)) do
+            "required_status_checks" => direct
+          }} <- request.(:get, "#{branch_path}/protection", nil),
+         true <- strict_checks?(request, scope, target, direct, required_check, integrations) do
       :ok
     else
       _ -> {:error, :strict_protection_required}
     end
   end
+
+  defp valid_integrations?(checks) when is_map(checks) and map_size(checks) <= 32,
+    do: Enum.all?(checks, fn {name, id} -> is_binary(name) and name != "" and is_integer(id) and id > 0 end)
+
+  defp valid_integrations?(_), do: false
+
+  defp strict_checks?(_, _, _, %{"strict" => true, "checks" => checks}, required, integrations),
+    do: checks_match?(checks, "app_id", required, integrations)
+
+  defp strict_checks?(request, scope, target, nil, required, integrations) do
+    path = scope <> "/rules/branches/" <> URI.encode(target, &URI.char_unreserved?/1)
+
+    # This endpoint returns only rules active for the pinned branch. Do not
+    # infer strictness from check results, a policy name, or any other branch.
+    with true <- Map.has_key?(integrations, required),
+         {:ok,
+          [
+            %{
+              "type" => "required_status_checks",
+              "parameters" => %{
+                "strict_required_status_checks_policy" => true,
+                "do_not_enforce_on_create" => false,
+                "required_status_checks" => checks
+              }
+            }
+          ]} <- request.(:get, path, nil) do
+      checks_match?(checks, "integration_id", required, integrations)
+    else
+      _ -> false
+    end
+  end
+
+  defp strict_checks?(_, _, _, _, _, _), do: false
+
+  defp checks_match?(checks, key, required, integrations) when is_list(checks) and length(checks) <= 100 do
+    requirements = Map.put_new(integrations, required, :any_bound_app)
+
+    Enum.all?(requirements, fn {name, expected} ->
+      case Enum.filter(checks, &match?(%{"context" => ^name}, &1)) do
+        [%{^key => id}] when is_integer(id) and id > 0 -> expected == :any_bound_app or id == expected
+        _ -> false
+      end
+    end)
+  end
+
+  defp checks_match?(_, _, _, _), do: false
 
   defp verify_outcome(result, request, pr_path, scope, identity) do
     with {:ok, %{"state" => "closed", "merged" => true, "merge_commit_sha" => commit}} <-
