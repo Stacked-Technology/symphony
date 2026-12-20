@@ -115,6 +115,41 @@ defmodule SymphonyElixir.GitHub.CheckedMergeTest do
     refute_received {:write, _, _}
   end
 
+  test "rejects malformed app configuration and unsupported direct protection without falling back" do
+    malformed = Map.put(@options, :required_check_integrations, [{"required-ci", 5}])
+    assert {:error, :strict_protection_required} = CheckedMerge.run(malformed, @receipt, transport(self(), %{}))
+
+    direct = @protection["required_status_checks"]
+
+    checks =
+      Enum.map(direct["checks"], fn %{"context" => name, "app_id" => id} ->
+        %{"context" => name, "integration_id" => id}
+      end)
+
+    rules =
+      {:ok,
+       [
+         %{
+           "type" => "required_status_checks",
+           "parameters" => %{
+             "strict_required_status_checks_policy" => true,
+             "do_not_enforce_on_create" => false,
+             "required_status_checks" => checks
+           }
+         }
+       ]}
+
+    opts = Map.put(@options, :required_check_integrations, %{"required-ci" => 5})
+
+    for configuration <- [%{direct | "strict" => false}, %{direct | "checks" => %{"required-ci" => 5}}] do
+      protection = {:ok, %{@protection | "required_status_checks" => configuration}}
+      request = transport(self(), %{protection: protection, rules: rules})
+      assert {:error, :strict_protection_required} = CheckedMerge.run(opts, @receipt, request)
+    end
+
+    refute_received {:write, _, _}
+  end
+
   test "surfaces a refusal or mismatched merged tree instead of reporting completion" do
     request = transport(self(), %{merge_reply: {:ok, %{"merged" => false}}, merged: false})
     assert {:error, :merge_refused} = CheckedMerge.run(@options, @receipt, request)
