@@ -51,7 +51,9 @@ defmodule SymphonyElixir.GitHub.OperatorCli do
          {:ok, mode, base} <- merge_mode(opts, head) do
       scope = "/repos/" <> repo
       pr = "#{scope}/pulls/#{number}"
-      branch = "#{scope}/branches/" <> URI.encode(target, &URI.char_unreserved?/1)
+      segment = URI.encode(target, &URI.char_unreserved?/1)
+      branch = "#{scope}/branches/" <> segment
+      rules = "#{scope}/rules/branches/" <> segment
 
       {:ok,
        %{
@@ -63,7 +65,8 @@ defmodule SymphonyElixir.GitHub.OperatorCli do
          pr: pr,
          merge: pr <> "/merge",
          scope: scope,
-         reads: pinned_reads(mode, scope, pr, branch, base, head),
+         reads: pinned_reads(mode, scope, pr, branch, rules, base, head),
+         rules: rules,
          merge_read: nil,
          argv: cli_args(home, gh),
          runner: runner,
@@ -118,8 +121,8 @@ defmodule SymphonyElixir.GitHub.OperatorCli do
     end
   end
 
-  defp pinned_reads(mode, scope, pr, branch, base, head) do
-    reads = MapSet.new([pr, branch, branch <> "/protection", "#{scope}/git/commits/#{head}"])
+  defp pinned_reads(mode, scope, pr, branch, rules, base, head) do
+    reads = MapSet.new([pr, branch, branch <> "/protection", rules, "#{scope}/git/commits/#{head}"])
 
     if mode == :merge do
       MapSet.put(reads, "#{scope}/compare/#{base}...#{head}?per_page=1")
@@ -169,10 +172,7 @@ defmodule SymphonyElixir.GitHub.OperatorCli do
 
     case state.runner.(@env, args, state.timeout) do
       {:ok, data} when is_binary(data) and byte_size(data) <= @max_output ->
-        case Jason.decode(data) do
-          {:ok, body} when is_map(body) -> {:ok, body}
-          _ -> {:error, :unknown}
-        end
+        decode_response(data, method == "GET" and path == state.rules)
 
       {:error, :timeout} ->
         {:error, :timeout}
@@ -184,6 +184,14 @@ defmodule SymphonyElixir.GitHub.OperatorCli do
     _ -> {:error, :unknown}
   catch
     _, _ -> {:error, :unknown}
+  end
+
+  defp decode_response(data, allow_array) do
+    case Jason.decode(data) do
+      {:ok, body} when is_map(body) -> {:ok, body}
+      {:ok, body} when allow_array and is_list(body) -> {:ok, body}
+      _ -> {:error, :unknown}
+    end
   end
 
   defp run_port(executable, argv, timeout) do

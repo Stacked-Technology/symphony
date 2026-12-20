@@ -73,6 +73,83 @@ defmodule SymphonyElixir.GitHub.CheckedMergeTest do
     refute_received {:write, _, _}
   end
 
+  test "requires both pinned apps from the effective current branch rules" do
+    checks = [%{"context" => "required-ci", "integration_id" => 5}, %{"context" => "scope", "integration_id" => 5}]
+
+    parameters = %{
+      "strict_required_status_checks_policy" => true,
+      "do_not_enforce_on_create" => false,
+      "required_status_checks" => checks
+    }
+
+    rule = %{"type" => "required_status_checks", "parameters" => parameters}
+    direct = {:ok, %{@protection | "required_status_checks" => nil}}
+    opts = Map.put(@options, :required_check_integrations, %{"required-ci" => 5, "scope" => 5})
+
+    assert {:ok, @merged} = CheckedMerge.run(opts, @receipt, transport(self(), %{protection: direct, rules: {:ok, [rule]}}))
+    assert_receive {:write, @merge_path, _}
+
+    assert {:error, :strict_protection_required} =
+             CheckedMerge.run(@options, @receipt, transport(self(), %{protection: direct, rules: {:ok, [rule]}}))
+
+    wrong_checks = List.replace_at(checks, 1, %{"context" => "scope", "integration_id" => 6})
+
+    wrong = %{
+      "strict_required_status_checks_policy" => false,
+      "do_not_enforce_on_create" => true,
+      "required_status_checks" => wrong_checks
+    }
+
+    for {key, value} <- wrong do
+      rejected = %{rule | "parameters" => Map.put(parameters, key, value)}
+
+      assert {:error, :strict_protection_required} =
+               CheckedMerge.run(opts, @receipt, transport(self(), %{protection: direct, rules: {:ok, [rejected]}}))
+    end
+
+    for bad_rules <- [{:error, :not_found}, {:ok, []}, {:ok, [rule, rule]}] do
+      assert {:error, :strict_protection_required} =
+               CheckedMerge.run(opts, @receipt, transport(self(), %{protection: direct, rules: bad_rules}))
+    end
+
+    refute_received {:write, _, _}
+  end
+
+  test "rejects malformed app configuration and unsupported direct protection without falling back" do
+    malformed = Map.put(@options, :required_check_integrations, [{"required-ci", 5}])
+    assert {:error, :strict_protection_required} = CheckedMerge.run(malformed, @receipt, transport(self(), %{}))
+
+    direct = @protection["required_status_checks"]
+
+    checks =
+      Enum.map(direct["checks"], fn %{"context" => name, "app_id" => id} ->
+        %{"context" => name, "integration_id" => id}
+      end)
+
+    rules =
+      {:ok,
+       [
+         %{
+           "type" => "required_status_checks",
+           "parameters" => %{
+             "strict_required_status_checks_policy" => true,
+             "do_not_enforce_on_create" => false,
+             "required_status_checks" => checks
+           }
+         }
+       ]}
+
+    opts = Map.put(@options, :required_check_integrations, %{"required-ci" => 5})
+
+    for configuration <- [%{direct | "strict" => false}, %{direct | "checks" => %{"required-ci" => 5}}] do
+      protection = {:ok, %{@protection | "required_status_checks" => configuration}}
+      request = transport(self(), %{protection: protection, rules: rules})
+      assert {:error, :strict_protection_required} = CheckedMerge.run(opts, @receipt, request)
+    end
+
+    refute_received {:write, _, _}
+  end
+
   test "surfaces a refusal or mismatched merged tree instead of reporting completion" do
     request = transport(self(), %{merge_reply: {:ok, %{"merged" => false}}, merged: false})
     assert {:error, :merge_refused} = CheckedMerge.run(@options, @receipt, request)
@@ -182,6 +259,9 @@ defmodule SymphonyElixir.GitHub.CheckedMergeTest do
 
       :get, @branch <> "/protection", nil ->
         Map.get(opts, :protection, {:ok, @protection})
+
+      :get, @scope <> "/rules/branches/release%2Fv1.2", nil ->
+        Map.get(opts, :rules, {:error, :not_found})
 
       :get, @branch, nil ->
         {:ok, %{"name" => "release/v1.2", "commit" => %{"sha" => Map.get(opts, :base, @base)}}}
