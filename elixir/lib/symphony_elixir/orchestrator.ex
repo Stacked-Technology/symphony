@@ -7,7 +7,7 @@ defmodule SymphonyElixir.Orchestrator do
   require Logger
   import Bitwise, only: [<<<: 2]
 
-  alias SymphonyElixir.{AgentRunner, Config, OperatorBlockers, StatusDashboard, Tracker, Workspace}
+  alias SymphonyElixir.{AgentRunner, Config, OperatorBlockers, StackedEvents, StatusDashboard, Tracker, Workspace}
   alias SymphonyElixir.Codex.IssueProfile
   alias SymphonyElixir.Tracker.Issue
 
@@ -128,10 +128,12 @@ defmodule SymphonyElixir.Orchestrator do
   end
 
   def handle_info(:run_poll_cycle, state) do
+    previous = state
     state = refresh_runtime_config(state)
     state = maybe_dispatch(state)
     state = schedule_tick(state, state.poll_interval_ms)
     state = %{state | poll_check_in_progress: false}
+    StackedEvents.capacity(previous, state)
 
     notify_dashboard()
     {:noreply, state}
@@ -146,11 +148,13 @@ defmodule SymphonyElixir.Orchestrator do
         {:noreply, state}
 
       issue_id ->
+        previous = state
         {running_entry, state} = pop_running_entry(state, issue_id)
         state = record_session_completion_totals(state, running_entry)
         session_id = running_entry_session_id(running_entry)
 
         state = handle_agent_down(reason, state, issue_id, running_entry, session_id)
+        StackedEvents.capacity(previous, state)
 
         Logger.info("Agent task finished for issue_id=#{issue_id} session_id=#{session_id} reason=#{inspect(reason)}")
 
@@ -221,6 +225,7 @@ defmodule SymphonyElixir.Orchestrator do
     if input_required_blocker?(running_entry) do
       block_input_required_agent_down(state, issue_id, running_entry, session_id, :normal)
     else
+      StackedEvents.worker(:completed, issue_id, running_entry)
       Logger.info("Agent task completed for issue_id=#{issue_id} session_id=#{session_id}; scheduling active-state continuation check")
 
       state
@@ -796,6 +801,7 @@ defmodule SymphonyElixir.Orchestrator do
     }
 
     blocked_entry = Map.merge(blocked_entry, durable_blocker_record(state.blocker_store, running_entry, blocked_entry))
+    StackedEvents.worker(:blocked, issue_id, running_entry)
 
     %{
       state

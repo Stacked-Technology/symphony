@@ -56,7 +56,8 @@ defmodule SymphonyElixir.Application do
       ]
 
       Supervisor.start_link(
-        children ++ admission_children() ++ delivery_children,
+        SymphonyElixir.StackedEvents.child_specs(Application.get_env(:symphony_elixir, :stacked_events)) ++
+          children ++ admission_children() ++ delivery_children,
         strategy: :one_for_one,
         name: SymphonyElixir.Supervisor
       )
